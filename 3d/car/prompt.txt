@@ -1,0 +1,15 @@
+Build an original futuristic sports car in 3D that I can orbit with my mouse. One file, index.html, using three.js from https://unpkg.com/three@0.170.0/build/three.module.js. No Blender, no model files, no image files: every shape and texture is built in code.
+
+LOOK: a studio photo from a car launch, not a video game. Do not copy any real brand, badge or model.
+
+SHAPE: a very low, wide hypercar. Build the body as one smooth continuous surface from curves (cross sections along the length, many segments), with wide wheel arches, a sharp nose, a sloping glass cabin, side air intakes, a rear diffuser and a thin wing. Real proportions: 4.6 m long, 1.1 m high, wheels 0.7 m. The wheels sit inside the arches.
+
+DETAIL: thin panel gaps, a thin LED line for the front lights, one wide red LED line across the back, detailed spoked wheels with tires, brake discs and orange calipers, dark glass with a hint of the seats.
+
+LIGHT: deep metallic orange paint with clear coat, black studio, long soft white light strips above that draw clean reflections along the body (build an environment map in code), a mirror-like wet black floor that reflects the car.
+
+CAMERA: portrait phone screen first, the subject fills the width of the frame. Slow automatic orbit until I drag with the mouse. Filmic tone mapping, a soft glow only on the brightest parts, pure black background.
+
+KEEP IT SAFE: use only the standard three.js materials and lights, and do not change the built-in shaders. It must show up within 3 seconds and run smoothly on a normal laptop. Use instancing for repeated parts.
+
+Before you finish, check that nothing floats and nothing pokes through, then fix the three things that look most fake.

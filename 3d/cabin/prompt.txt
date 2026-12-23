@@ -1,0 +1,15 @@
+Build a cozy wooden cabin at night in 3D that I can orbit with my mouse. One file, index.html, using three.js from https://unpkg.com/three@0.170.0/build/three.module.js. No Blender, no model files, no image files: every shape is built in code.
+
+HOUSE: a small log cabin with stacked round logs that cross at the corners, a steep plank roof with overhang and snow on it, a stone chimney, a porch with posts, railing and three steps, a door with a handle, and windows with frames and crossbars. Real proportions: the door is 2 meters tall.
+
+DETAIL: nothing perfectly straight or repeated. Give every log, plank and stone a slightly different size, angle and shade. Draw wood grain and stone texture on a canvas in code.
+
+LIGHT: night, black sky, but the cabin itself must be easy to see. Warm orange light spills out of the windows onto the snow, a lantern hangs on the porch and lights the front wall, and a cool moon light shows the logs and the roof. Soft shadows. The windows glow.
+
+SCENE: snowy ground with soft bumps and a path to the door, eight pine trees of different heights, a wood pile, smoke rising from the chimney, slow falling snow.
+
+CAMERA: portrait phone screen first. Start low, in front and to the side, the cabin fills the width of the frame. Slow automatic orbit until I drag. Filmic tone mapping.
+
+KEEP IT SAFE: use only the standard three.js materials and lights. Do not change the built-in shaders.
+
+Before you finish, check that nothing floats, nothing pokes through a wall, and the door reaches the porch floor.

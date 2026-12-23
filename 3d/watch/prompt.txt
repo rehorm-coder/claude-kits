@@ -1,0 +1,17 @@
+Build the inside of a mechanical watch in 3D, running, that I can orbit with my mouse. One file, index.html, using three.js from https://unpkg.com/three@0.170.0/build/three.module.js. No Blender, no model files, no image files: every shape and texture is built in code.
+
+LOOK: a macro photo from a luxury watch catalog, not a video game. No brand names, no logos.
+
+SHAPES: a round steel case ring, a brushed main plate, at least nine brass and steel gears of different sizes with real teeth and cut-out spokes, a balance wheel with a spiral hairspring, an escape wheel with a pallet fork, a mainspring barrel, polished bridges with beveled edges on top.
+
+DETAIL: blue steel screws with slots, red ruby jewels in gold rings, circular brushed patterns drawn on a canvas in code, tiny differences in every part.
+
+MOTION: the gears that touch each other turn in opposite directions at speeds that match their tooth counts. The escape wheel moves in small ticks, the balance wheel swings back and forth, the hairspring breathes.
+
+LIGHT: warm orange key light from the upper left, a cool thin light from behind, soft reflections from an environment map built in code, deep soft shadows.
+
+CAMERA: portrait phone screen first, the subject fills the width of the frame. Slow automatic orbit until I drag with the mouse. Filmic tone mapping, a soft glow only on the brightest parts, pure black background.
+
+KEEP IT SAFE: use only the standard three.js materials and lights, and do not change the built-in shaders. It must show up within 3 seconds and run smoothly on a normal laptop. Use instancing for repeated parts.
+
+Before you finish, check that nothing floats and nothing pokes through, then fix the three things that look most fake.

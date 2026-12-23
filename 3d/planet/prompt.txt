@@ -1,0 +1,17 @@
+Build a volcanic planet I can spin with my mouse. One file, index.html. One raw WebGL fragment shader on a full-screen quad, no libraries, no image files.
+
+LOOK: a real photo from a space probe, not a video game. Black basalt crust, glowing orange lava in the cracks, pure black space.
+
+SURFACE: build the height in the shader from 3D noise in three scales: continents, mountain ridges, fine cracks. Bend the noise with more noise so nothing looks repeated. Use the height for the bumps, so mountains catch the light.
+
+LIGHT: one warm sun from the upper left, in front of the planet, so about two thirds of the disc is lit. A soft edge between day and night. On the night side only the lava glows. Lava is brightest in the deepest cracks and fades to dark red at the edges. Big bright rivers I can see from far away, not only thin lines.
+
+AIR: a thin orange glow that hugs the edge of the planet, strong on the sun side, gone on the night side. A few thin ash clouds.
+
+CAMERA: the planet fills 80% of the screen width on a phone, tilted 20 degrees, and turns once every 40 seconds. Small, sharp stars.
+
+FINISH: filmic tone mapping, a soft glow around the lava, no visible seams or banding.
+
+SPEED: it must show up within 2 seconds and run smoothly on a normal laptop. Keep the shader simple enough for that: at most 40 noise calls per pixel, no precomputed textures.
+
+Before you finish, read your shader once more and fix the three things that look most fake.

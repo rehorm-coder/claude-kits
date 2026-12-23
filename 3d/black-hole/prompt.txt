@@ -1,0 +1,17 @@
+Build a black hole I can orbit with my mouse. One file, index.html. One raw WebGL fragment shader on a full-screen quad, no libraries, no image files.
+
+LOOK: a frame from a big-budget space film, not a video game. Pure black space, burning orange and white-gold matter.
+
+SHAPE: bend the light for real: march each ray in small steps around the hole and curve it, so the far side of the disc appears as a glowing arch above and below the black center. A perfectly black center with a thin, very bright ring around it.
+
+DETAIL: the disc is thin and made of hundreds of fine streaks of gas in different brightness, bent with noise, spinning faster near the center. White-gold inside, orange in the middle, dark red at the edge. The side that moves toward me is brighter. No blurry blobs.
+
+BACKGROUND: small, sharp stars that are bent around the hole.
+
+CAMERA: portrait phone screen first, the disc fills the width of the frame, seen from slightly above and tilted 15 degrees. Slow automatic orbit until I drag.
+
+FINISH: filmic tone mapping, a soft glow around the brightest parts, no visible seams or banding.
+
+SPEED: it must show up within 2 seconds and run smoothly on a normal laptop. At most 120 steps per ray, no precomputed textures.
+
+Before you finish, read your shader once more and fix the three things that look most fake.

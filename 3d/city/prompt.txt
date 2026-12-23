@@ -1,0 +1,15 @@
+Build a huge futuristic city at night in 3D that I can orbit with my mouse. One file, index.html, using three.js from https://unpkg.com/three@0.170.0/build/three.module.js. No Blender, no model files, no image files: every shape and texture is built in code.
+
+LOOK: a frame from a big-budget science fiction film, not a video game. Wet black streets, thousands of lit windows, orange and amber light with a few deep blue accents.
+
+SHAPES: a dense center with very tall towers of different designs (stepped, twisted, slim, round, with antennas), smaller buildings around them, a grid of streets with one wide avenue, elevated highways, bridges between towers. No two towers look the same.
+
+DETAIL: windows drawn on a canvas in code, some dark, some bright. Rooftop machines, red beacon lights, glowing edges on a few towers, abstract light panels without any words or logos.
+
+LIFE: streams of cars as moving white and red lights on the streets and highways, flying vehicles between the towers, light beams from the tallest roofs, thin orange fog low between the buildings.
+
+CAMERA: portrait phone screen first, the subject fills the width of the frame. Slow automatic orbit until I drag with the mouse. Filmic tone mapping, a soft glow only on the brightest parts, pure black background.
+
+KEEP IT SAFE: use only the standard three.js materials and lights, and do not change the built-in shaders. It must show up within 3 seconds and run smoothly on a normal laptop. Use instancing for repeated parts.
+
+Before you finish, check that nothing floats and nothing pokes through, then fix the three things that look most fake.

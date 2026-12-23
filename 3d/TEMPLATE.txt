@@ -1,0 +1,19 @@
+Build [YOUR OBJECT] in 3D that I can orbit with my mouse. One file, index.html, using three.js from https://unpkg.com/three@0.170.0/build/three.module.js. No Blender, no model files, no image files: every shape and texture is built in code.
+
+LOOK: [a studio photo / a movie frame / a macro photo], not a video game. [Two or three materials and colors.]
+
+SHAPES, big to small:
+- Big: [the main body and real proportions, with sizes in meters]
+- Small: [the parts you notice second]
+- Tiny: [screws, scratches, seams, lights]
+Nothing perfectly straight or repeated: small differences in size, angle and shade.
+
+LIGHT: [one warm light from the upper left], [one cool light from behind], soft shadows.
+
+MOTION: [what moves by itself, and how fast].
+
+CAMERA: portrait phone screen first, the subject fills the width of the frame, seen from [slightly above]. Slow automatic orbit until I drag with the mouse. Filmic tone mapping, pure black background.
+
+KEEP IT SAFE: use only the standard three.js materials and lights, and do not change the built-in shaders. It must show up within 3 seconds and run smoothly on a normal laptop.
+
+Before you finish, check that nothing floats and nothing pokes through, then fix the three things that look most fake.

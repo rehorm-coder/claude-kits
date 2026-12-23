@@ -1,0 +1,7 @@
+MESSAGE 1 (the screen was completely white)
+
+Look at screenshot.png, that is how it renders: the whole screen is white with a dark vignette, no city at all, no console errors. Most likely a NaN or infinite pixel in the half-float target that the bloom blur spreads over everything. Find the cause and fix it, and also clamp every bright-pass sample to 0..20 and turn NaN into 0 so it can never happen again. Keep everything else.
+
+MESSAGE 2 (it worked, but it was too dark)
+
+Look at the new screenshot.png. The city works now, but it is far too dark and thin. Make it feel huge and alive: about 3 times brighter windows with many more lit ones, strong warm amber light rising from the streets onto the lower walls of the towers, glowing orange fog between the buildings so the layers separate in depth, a warm glow on the horizon behind the skyline, a wider soft bloom on the bright parts, brighter car streams on the avenue and highways. Bring the camera lower and closer so the towers fill the frame and rise above it. Keep pure black only in the sky at the very top. Keep the speed and everything else.

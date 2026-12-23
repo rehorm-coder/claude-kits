@@ -1,0 +1,916 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Night City</title>
+<link rel="modulepreload" href="https://unpkg.com/three@0.170.0/build/three.module.js">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;height:100dvh;touch-action:none;cursor:grab}
+  canvas.drag{cursor:grabbing}
+  #msg{position:fixed;inset:0;display:none;place-items:center;padding:2rem;text-align:center;color:#d9a066;font:16px/1.5 system-ui,sans-serif}
+</style>
+</head>
+<body>
+<div id="msg" role="alert"></div>
+<script type="module">
+const fail = t => { const m = document.getElementById('msg'); m.textContent = t; m.style.display = 'grid'; };
+let T;
+try { T = await import('https://unpkg.com/three@0.170.0/build/three.module.js'); }
+catch (e) { fail('three.js could not be loaded. Check the internet connection and reload.'); throw e; }
+
+let renderer;
+try { renderer = new T.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' }); }
+catch (e) { fail('This browser could not start WebGL 2, which the city needs.'); throw e; }
+
+/* ───────────────────────── basics ───────────────────────── */
+renderer.toneMapping = T.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.autoClear = false;
+renderer.setClearColor(0x000000, 1);
+document.body.appendChild(renderer.domElement);
+const canvas = renderer.domElement;
+
+let seed = 20817;
+const rnd = () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const rr = (a, b) => a + (b - a) * rnd();
+const ri = (a, b) => Math.floor(rr(a, b + 1));
+const pick = a => a[Math.floor(rnd() * a.length)];
+const { PI, sin, cos, abs, max, min, hypot, sqrt, round, ceil, floor } = Math;
+
+const scene = new T.Scene();
+const HAZE = new T.Color(.20, .08, .022);            // warm haze; the horizon glow starts from exactly this colour
+scene.fog = new T.FogExp2(0x000000, 0.00074); scene.fog.color.copy(HAZE);
+const camera = new T.PerspectiveCamera(42, 1, 5, 4500);
+scene.add(camera);
+const root = new T.Group();       // everything the wet street reflects
+const groundGroup = new T.Group();// the street surface itself
+const airGroup = new T.Group();   // low fog and light pools, not reflected
+scene.add(root, groundGroup, airGroup);
+
+/* City plan, in metres. Street centre lines: x = ±160, ±240 … ±960 and z = 80·k.
+   The avenue is |x| < 24. Streets are 18 wide, blocks are 62 wide. */
+const G0 = 0.5;                   // top of the pavement
+const BASE = 5.4;                 // top of the shop floor; window rows start here
+const FL = 3.6;                   // storey height
+const snap = y => BASE + FL * max(1, round((y - BASE) / FL));
+const inStreet = (x, z, m = 0) => {
+  const ax = abs(x);
+  if (ax < 24 + m) return true;
+  if (ax > 120 && abs(ax - 80 * round(ax / 80)) < 9 + m) return true;
+  return abs(z - 80 * round(z / 80)) < 9 + m;
+};
+
+/* ───────────────────────── canvas textures ───────────────────────── */
+const mk = (w, h, draw) => { const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'), w, h); return c; };
+const maxAniso = min(8, renderer.capabilities.getMaxAnisotropy());
+const tex = (c, srgb = true, wrap = true) => {
+  const t = new T.CanvasTexture(c);
+  if (srgb) t.colorSpace = T.SRGBColorSpace;
+  if (wrap) t.wrapS = t.wrapT = T.RepeatWrapping;
+  t.anisotropy = maxAniso;
+  return t;
+};
+const WARM = [[255,166,78],[255,140,52],[255,190,112],[255,118,34],[255,214,160],[255,152,64]];
+const COOL = [[96,150,255],[130,180,255],[70,120,250]];
+const rgb = (c, b) => `rgb(${c[0] * b | 0},${c[1] * b | 0},${c[2] * b | 0})`;
+
+// 64 x 64 windows per texture. kind: how the windows are cut and how rooms are lit
+const WIN = [
+  { cw: 3.0, x: 3, w: 10, y: 4,  h: 9,  lit: .72, run: [1, 5],  dark: .06, cool: .015 }, // offices
+  { cw: 3.4, x: 0, w: 16, y: 5,  h: 7,  lit: .70, run: [4, 18], dark: .10, cool: .02 },  // ribbon glass
+  { cw: 2.2, x: 5, w: 6,  y: 1,  h: 14, lit: .70, run: [1, 4],  dark: .05, cool: .01 },  // tall slits
+  { cw: 3.6, x: 4, w: 8,  y: 4,  h: 8,  lit: .54, run: [1, 2],  dark: .03, cool: .01 },  // homes
+  { cw: 3.0, x: 2, w: 12, y: 3,  h: 10, lit: .62, run: [2, 7],  dark: .10, cool: .55 },  // blue accent
+  { cw: 2.6, x: 2, w: 12, y: 2,  h: 12, lit: .80, run: [2, 10], dark: .05, cool: .0 },   // golden glass
+];
+const winTex = WIN.map(k => {
+  const em = mk(1024, 1024, (g, S) => {
+    g.fillStyle = '#000'; g.fillRect(0, 0, S, S);
+    for (let r = 0; r < 64; r++) {
+      const off = rnd() < k.dark, full = !off && rnd() < .07;
+      const lit = off ? .05 : full ? .93 : k.lit * rr(.5, 1.4);
+      const floorCol = pick(WARM);
+      let c = 0;
+      while (c < 64) {
+        const n = min(64 - c, ri(k.run[0], k.run[1]));
+        const on = rnd() < lit;
+        const col = rnd() < k.cool ? pick(COOL) : rnd() < .6 ? floorCol : pick(WARM);
+        let b = .36 + .52 * Math.pow(rnd(), 1.6);
+        if (rnd() < .07) b = 1;
+        for (let i = 0; i < n; i++, c++) {
+          const X = c * 16 + k.x, Y = r * 16 + k.y;
+          if (!on) { g.fillStyle = 'rgb(9,7,7)'; g.fillRect(X, Y, k.w, k.h); continue; }
+          const v = b * rr(.82, 1);
+          g.fillStyle = rgb(col, v * .72); g.fillRect(X, Y, k.w, k.h);
+          g.fillStyle = rgb(col, v); g.fillRect(X, Y, k.w, k.h * .4);           // ceiling light
+          if (rnd() < .3) { g.fillStyle = rgb(col, v * .3); g.fillRect(X + ri(0, k.w - 4), Y + k.h * .5, 4, k.h * .5); } // furniture, people
+          if (rnd() < .13) { g.fillStyle = rgb(col, v * .42); g.fillRect(X, Y, k.w, k.h * rr(.3, .8)); }                 // blinds
+        }
+      }
+    }
+  });
+  const di = mk(256, 256, (g, S) => {
+    g.fillStyle = '#5c5753'; g.fillRect(0, 0, S, S);
+    for (let r = 0; r < 16; r++) for (let c = 0; c < 16; c++) {
+      g.fillStyle = `rgb(${ri(20, 30)},${ri(21, 31)},${ri(26, 38)})`;
+      g.fillRect(c * 16 + k.x, r * 16 + k.y, k.w, k.h);
+    }
+    g.fillStyle = 'rgba(0,0,0,.35)';
+    for (let r = 0; r < 16; r++) g.fillRect(0, r * 16 + 15, S, 1);
+  });
+  const d = tex(di); d.repeat.set(4, 4);
+  return { em: tex(em), di: d };
+});
+
+const shopTex = tex(mk(2048, 64, (g, W, H) => {
+  g.fillStyle = '#080605'; g.fillRect(0, 0, W, H);
+  let x = 0;
+  while (x < W) {
+    const w = ri(40, 150), on = rnd() < .74, col = rnd() < .07 ? pick(COOL) : pick(WARM), b = rr(.35, .95);
+    if (on) {
+      const gr = g.createLinearGradient(0, 8, 0, H);
+      gr.addColorStop(0, rgb(col, b)); gr.addColorStop(1, rgb(col, b * .45));
+      g.fillStyle = gr; g.fillRect(x + 3, 12, w - 6, H - 18);
+      g.fillStyle = 'rgba(0,0,0,.65)';
+      for (let i = x + 3; i < x + w - 3; i += 18) g.fillRect(i, 12, 2, H - 18);
+      for (let i = 0; i < 4; i++) g.fillRect(x + ri(4, max(5, w - 10)), H - ri(18, 30), ri(3, 9), 30);
+    }
+    x += w;
+  }
+}));
+
+// periodic cloud noise, 0..1
+const noise = (S, per, oct) => {
+  const out = new Float32Array(S * S); let amp = 1, tot = 0;
+  for (let o = 0; o < oct; o++, per *= 2, amp *= .5) {
+    const L = new Float32Array(per * per).map(() => rnd()); tot += amp;
+    for (let y = 0; y < S; y++) {
+      const fy = y / S * per, y0 = fy | 0, y1 = (y0 + 1) % per; let ty = fy - y0; ty = ty * ty * (3 - 2 * ty);
+      for (let x = 0; x < S; x++) {
+        const fx = x / S * per, x0 = fx | 0, x1 = (x0 + 1) % per; let tx = fx - x0; tx = tx * tx * (3 - 2 * tx);
+        const a = L[y0 * per + x0], b = L[y0 * per + x1], c = L[y1 * per + x0], d = L[y1 * per + x1];
+        out[y * S + x] += amp * (a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty);
+      }
+    }
+  }
+  return out.map(v => v / tot);
+};
+const noiseTex = (S, per, oct, f, srgb) => tex(mk(S, S, g => {
+  const n = noise(S, per, oct), im = g.createImageData(S, S);
+  for (let i = 0; i < n.length; i++) { const v = 255 * min(1, max(0, f(n[i]))); im.data[i * 4] = im.data[i * 4 + 1] = im.data[i * 4 + 2] = v; im.data[i * 4 + 3] = 255; }
+  g.putImageData(im, 0, 0);
+}), srgb);
+
+const pool = (g, x, y, r, a, c = '255,142,52') => {
+  const q = g.createRadialGradient(x, y, 0, x, y, r);
+  q.addColorStop(0, `rgba(${c},${a})`); q.addColorStop(.45, `rgba(${c},${a * .4})`); q.addColorStop(1, `rgba(${c},0)`);
+  g.fillStyle = q; g.fillRect(x - r, y - r, 2 * r, 2 * r);
+};
+// one 80 m x 80 m street tile, crossing in the middle
+const streetTex = tex(mk(1024, 1024, (g, S) => {
+  const m = S / 80, c = S / 2;
+  g.fillStyle = '#0d0c0d'; g.fillRect(0, 0, S, S);
+  for (let i = 0; i < 260; i++) { g.fillStyle = `rgba(${rnd() < .5 ? '0,0,0' : '46,42,40'},${rr(.05, .28)})`; g.fillRect(rnd() * S, rnd() * S, rr(4, 70), rr(2, 14)); }
+  g.globalCompositeOperation = 'lighter';
+  for (const a of [-20, 20]) for (const b of [-7, 7]) { pool(g, c + b * m, c + a * m, 16 * m, .55); pool(g, c + a * m, c + b * m, 16 * m, .55); }
+  g.globalCompositeOperation = 'source-over';
+  g.fillStyle = 'rgba(190,150,105,.42)';
+  for (let a = 13; a < 40; a += 6) for (const s of [-1, 1]) {
+    const p = c + s * a * m;
+    g.fillRect(c - 1, p, 2.5, 2.6 * m * s); g.fillRect(p, c - 1, 2.6 * m * s, 2.5);
+  }
+  for (let k = -7; k <= 7; k += 2) for (const s of [-1, 1]) { // crosswalks
+    g.fillRect(c + k * m - 6, c + s * 11 * m - 12, 11, 24); g.fillRect(c + s * 11 * m - 12, c + k * m - 6, 24, 11);
+  }
+}));
+const avenueTex = tex(mk(512, 1024, (g, W, H) => {
+  const mx = W / 48, mz = H / 80, c = W / 2;
+  g.fillStyle = '#0e0c0c'; g.fillRect(0, 0, W, H);
+  for (let i = 0; i < 200; i++) { g.fillStyle = `rgba(${rnd() < .5 ? '0,0,0' : '50,44,40'},${rr(.05, .25)})`; g.fillRect(rnd() * W, rnd() * H, rr(2, 12), rr(20, 160)); }
+  g.globalCompositeOperation = 'lighter';
+  for (const s of [-1, 1]) for (const z of [-20, 20]) pool(g, c + s * 21 * mx, H / 2 + z * mz, 20 * mx, .62);
+  g.globalCompositeOperation = 'source-over';
+  for (const s of [-1, 1]) {
+    g.fillStyle = 'rgba(205,165,115,.45)';
+    for (const x of [5.5, 9.5, 13.5]) for (let z = 0; z < 80; z += 8) g.fillRect(c + s * x * mx - 1, z * mz, 2, 3 * mz);
+    g.fillRect(c + s * 17.8 * mx - 1, 0, 2, H);
+  }
+}));
+const hwTex = tex(mk(128, 256, (g, W, H) => {
+  const m = W / 16.2;
+  g.fillStyle = '#1b130d'; g.fillRect(0, 0, W, H);
+  for (const x of [0, W]) { const q = g.createLinearGradient(x, 0, W / 2, 0); q.addColorStop(0, 'rgba(255,130,40,.42)'); q.addColorStop(1, 'rgba(255,130,40,.05)'); g.fillStyle = q; g.fillRect(x ? W / 2 : 0, 0, W / 2, H); }
+  g.fillStyle = 'rgba(235,190,130,.55)';
+  g.fillRect(W / 2 - 3, 0, 2, H); g.fillRect(W / 2 + 1, 0, 2, H);
+  for (const s of [-1, 1]) for (let y = 0; y < H; y += 128) g.fillRect(W / 2 + s * 4.3 * m - 1, y, 2, 46);
+}));
+const softTex = tex(mk(128, 128, g => {
+  const q = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  q.addColorStop(0, '#fff'); q.addColorStop(.18, 'rgb(150,150,150)'); q.addColorStop(.5, 'rgb(48,48,48)'); q.addColorStop(1, '#000');
+  g.fillStyle = q; g.fillRect(0, 0, 128, 128);
+}), true, false);
+const beamTex = tex(mk(64, 256, (g, W, H) => {
+  const im = g.createImageData(W, H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const u = (x + .5) / W * 2 - 1, up = 1 - y / H;
+    const v = 255 * Math.pow(max(0, Math.exp(-u * u * 7) - .001), 1) * Math.pow(1 - up, 1.3) * min(1, abs(1 - abs(u)) * 6);
+    const i = (y * W + x) * 4; im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 255;
+  }
+  g.putImageData(im, 0, 0);
+}), true, false);
+// 16 abstract light panels: gradients, bars, rings, waves. No letters, no marks.
+const panelTex = tex(mk(1024, 1024, g => {
+  const S = 256;
+  for (let i = 0; i < 16; i++) {
+    const x = (i % 4) * S, y = (i >> 2) * S, cool = i % 5 === 3, P = cool ? COOL : WARM, a = pick(P), b = pick(P);
+    g.save(); g.beginPath(); g.rect(x, y, S, S); g.clip(); g.translate(x, y);
+    const q = g.createLinearGradient(0, 0, rr(0, S), S);
+    q.addColorStop(0, rgb(a, .75)); q.addColorStop(.55, rgb(b, .22)); q.addColorStop(1, rgb(a, .5));
+    g.fillStyle = q; g.fillRect(0, 0, S, S);
+    const t = i % 4;
+    if (t === 0) for (let k = 0; k < 16; k++) { g.fillStyle = rgb(pick(P), rr(.1, 1)); const h = rr(20, 210); g.fillRect(k * 16 + 2, S - h, 11, h); }
+    if (t === 1) for (let k = 9; k > 0; k--) { g.strokeStyle = rgb(k % 2 ? a : b, k % 2 ? .95 : .2); g.lineWidth = 9; g.beginPath(); g.arc(S * .5, S * .62, k * 18, 0, 7); g.stroke(); }
+    if (t === 2) for (let k = 0; k < 12; k++) { g.strokeStyle = rgb(pick(P), rr(.3, 1)); g.lineWidth = rr(3, 11); g.beginPath(); for (let u = 0; u <= S; u += 8) g.lineTo(u, k * 23 + 14 * sin(u * .03 + k * .7)); g.stroke(); }
+    if (t === 3) for (let k = 0; k < 64; k++) { g.fillStyle = rgb(pick(P), Math.pow(rnd(), 2)); g.fillRect((k % 8) * 32 + 2, (k >> 3) * 32 + 2, 28, 28); }
+    g.fillStyle = 'rgba(0,0,0,.22)'; for (let k = 0; k < S; k += 8) g.fillRect(0, k, S, 2);
+    g.restore();
+  }
+}));
+
+// Street light climbing the walls: strong at the pavement, gone at 220 m, with a soft pool above every lamp.
+// Used as a standard light map, so it falls on the wall material itself and costs no extra geometry.
+const enc = v => 255 * Math.pow(max(0, min(1, v)), 1 / 2.2), RISE = 220;
+const riseTex = tex(mk(64, 256, (g, W, H) => {
+  const im = g.createImageData(W, H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const t = 1 - (y + .5) / H, m = t * RISE, near = Math.exp(-m / 24), lamp = 1 - .34 * near * (.5 - .5 * cos(x / W * 2 * PI));
+    const v = (.8 * near + .22 * Math.exp(-m / 72)) * (1 - t) * lamp, i = (y * W + x) * 4;
+    im.data[i] = enc(v); im.data[i + 1] = enc(v * .40); im.data[i + 2] = enc(v * .10); im.data[i + 3] = 255;
+  }
+  g.putImageData(im, 0, 0);
+}));
+riseTex.wrapT = T.ClampToEdgeWrapping; riseTex.channel = 1;
+// glow on the horizon, from full at the ground to pure black high up
+const duskTex = tex(mk(4, 512, (g, W, H) => {
+  for (let y = 0; y < H; y++) { const t = 1 - (y + .5) / H, v = enc((.72 * Math.exp(-t * 5) + .28 * Math.exp(-t * 14)) * (1 - t) ** 1.5); g.fillStyle = `rgb(${v},${v},${v})`; g.fillRect(0, y, W, 1); }
+}), true, false);
+// upward fade of the fog banks
+const bankTex = tex(mk(4, 256, (g, W, H) => {
+  for (let y = 0; y < H; y++) { const t = 1 - (y + .5) / H, v = 255 * Math.exp(-t * 3.6) * (1 - t); g.fillStyle = `rgb(${v},${v},${v})`; g.fillRect(0, y, W, 1); }
+}), false, false);
+
+/* ───────────────────────── mesh building ───────────────────────── */
+const B = {};
+const bk = n => B[n] || (B[n] = { p: [], n: [], u: [], c: [], i: [] });
+const WHITE = [1, 1, 1], NOUV = [0, 0, 1, 0, 1, 1, 0, 1];
+// a,b,c,d run counter-clockwise when seen from outside
+function quad(name, a, b, c, d, uv = NOUV, col = WHITE) {
+  const k = bk(name), s = k.p.length / 3;
+  const ux = c[0] - a[0], uy = c[1] - a[1], uz = c[2] - a[2], vx = d[0] - b[0], vy = d[1] - b[1], vz = d[2] - b[2];
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx; const l = hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+  k.p.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+  for (let q = 0; q < 4; q++) { k.n.push(nx, ny, nz); k.c.push(col[0], col[1], col[2]); }
+  k.u.push(uv[0], uv[1], uv[2], uv[3], uv[4], uv[5], uv[6], uv[7]);
+  k.i.push(s, s + 1, s + 2, s, s + 2, s + 3);
+}
+// polygons are lists of [x, z] going from +x towards +z
+const ngon = (cx, cz, n, r, rot = 0, e = 1) => Array.from({ length: n }, (_, i) => { const a = i / n * 2 * PI, x = r * cos(a), z = r * e * sin(a); return [cx + x * cos(rot) - z * sin(rot), cz + x * sin(rot) + z * cos(rot)]; });
+const local = (cx, cz, pts, rot = 0) => pts.map(([x, z]) => [cx + x * cos(rot) - z * sin(rot), cz + x * sin(rot) + z * cos(rot)]);
+const rect = (cx, cz, w, d, rot = 0) => local(cx, cz, [[w, -d], [w, d], [-w, d], [-w, -d]], rot);
+const cham = (cx, cz, w, d, k, rot = 0) => local(cx, cz, [[w, -d + k], [w, d - k], [w - k, d], [-w + k, d], [-w, d - k], [-w, -d + k], [-w + k, -d], [w - k, -d]], rot);
+const centre = p => { let x = 0, z = 0; for (const q of p) { x += q[0]; z += q[1]; } return [x / p.length, z / p.length]; };
+const grow = (p, m) => { const [cx, cz] = centre(p); let r = 0; for (const q of p) r += hypot(q[0] - cx, q[1] - cz); const k = 1 + m / (r / p.length); return p.map(q => [cx + (q[0] - cx) * k, cz + (q[1] - cz) * k]); };
+
+function walls(style, rings, tint) {
+  const w = WIN[+style[1]], base = rings[0].p, n = base.length, U0 = ri(0, 63), V0 = ri(0, 63), us = [U0];
+  for (let j = 0; j < n; j++) { const a = base[j], b = base[(j + 1) % n]; us.push(us[j] + max(1, round(hypot(b[0] - a[0], b[1] - a[1]) / w.cw))); }
+  const Y = (r, j) => r.p[j][2] ?? r.y, V = y => (V0 + (y - BASE) / FL) / 64;
+  for (let i = 0; i < rings.length - 1; i++) for (let j = 0; j < n; j++) {
+    const lo = rings[i], hi = rings[i + 1], m = (j + 1) % n;
+    const a0 = [lo.p[j][0], Y(lo, j), lo.p[j][1]], b0 = [lo.p[m][0], Y(lo, m), lo.p[m][1]], a1 = [hi.p[j][0], Y(hi, j), hi.p[j][1]], b1 = [hi.p[m][0], Y(hi, m), hi.p[m][1]];
+    const ua = us[j] / 64, ub = us[j + 1] / 64;
+    quad(style, b0, a0, a1, b1, [ub, V(b0[1]), ua, V(a0[1]), ua, V(a1[1]), ub, V(b1[1])], tint);
+  }
+}
+function band(name, p, y0, y1, col, uScale) { // plain wall ring
+  let u = rnd();
+  for (let j = 0; j < p.length; j++) {
+    const a = p[j], b = p[(j + 1) % p.length], du = uScale ? hypot(b[0] - a[0], b[1] - a[1]) / uScale : 1;
+    quad(name, [b[0], y0, b[1]], [a[0], y0, a[1]], [a[0], y1, a[1]], [b[0], y1, b[1]], [u + du, 0, u, 0, u, 1, u + du, 1], col); u += du;
+  }
+}
+function lid(name, p, y, col, down) {
+  const c = centre(p), n = p.length; let cy = 0; for (const q of p) cy += (q[2] ?? y) / n;
+  const C = [c[0], cy, c[1]];
+  for (let j = 0; j < n; j++) {
+    const a = p[j], b = p[(j + 1) % n], A = [a[0], a[2] ?? y, a[1]], Q = [b[0], b[2] ?? y, b[1]];
+    // a triangle written as a quad whose last corner is the edge midpoint
+    const M = [(A[0] + Q[0]) / 2, (A[1] + Q[1]) / 2, (A[2] + Q[2]) / 2];
+    down ? quad(name, C, A, M, Q, NOUV, col) : quad(name, C, Q, M, A, NOUV, col);
+  }
+}
+const ROOF = [.5, .46, .44], TRIM = [.75, .7, .66];
+function rim(name, outer, inner, y, col) { for (let j = 0; j < outer.length; j++) { const m = (j + 1) % outer.length; quad(name, [inner[m][0], y, inner[m][1]], [outer[m][0], y, outer[m][1]], [outer[j][0], y, outer[j][1]], [inner[j][0], y, inner[j][1]], NOUV, col); } }
+function roof(p, y, par = 1.1) {
+  lid('dark', p, y, ROOF);
+  if (!par) return;
+  const q = grow(p, -.6);
+  band('dark', p, y, y + par, TRIM); rim('dark', p, q, y + par, TRIM);
+  for (let j = 0; j < p.length; j++) { const a = q[j], b = q[(j + 1) % p.length]; quad('dark', [a[0], y, a[1]], [b[0], y, b[1]], [b[0], y + par, b[1]], [a[0], y + par, a[1]], NOUV, ROOF); }
+}
+// a glowing band that hugs a wall
+function halo(p, y, h, col) { const q = grow(p, .35); band('glow', q, y, y + h, col); rim('glow', q, p, y + h, col); lidRing(q, p, y, col); }
+function lidRing(o, i, y, col) { for (let j = 0; j < o.length; j++) { const m = (j + 1) % o.length; quad('glow', [i[j][0], y, i[j][1]], [o[j][0], y, o[j][1]], [o[m][0], y, o[m][1]], [i[m][0], y, i[m][1]], NOUV, col); } }
+// square rod between two points, may taper
+function rod(name, a, b, wa, wb, col) {
+  let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]; const l = hypot(...d); d = d.map(v => v / l);
+  const r = abs(d[1]) < .9 ? [0, 1, 0] : [1, 0, 0];
+  let s = [d[1] * r[2] - d[2] * r[1], d[2] * r[0] - d[0] * r[2], d[0] * r[1] - d[1] * r[0]]; const m = hypot(...s); s = s.map(v => v / m);
+  const t = [d[1] * s[2] - d[2] * s[1], d[2] * s[0] - d[0] * s[2], d[0] * s[1] - d[1] * s[0]];
+  const K = [[1, -1], [1, 1], [-1, 1], [-1, -1]], at = (o, w, k) => [0, 1, 2].map(i => o[i] + (s[i] * k[0] + t[i] * k[1]) * w / 2);
+  for (let j = 0; j < 4; j++) quad(name, at(a, wa, K[j]), at(a, wa, K[(j + 1) % 4]), at(b, wb, K[(j + 1) % 4]), at(b, wb, K[j]), NOUV, col);
+  quad(name, at(b, wb, K[0]), at(b, wb, K[1]), at(b, wb, K[2]), at(b, wb, K[3]), NOUV, col);
+}
+const faces = [];
+function prism(style, p, y0, y1, o = {}) {
+  const tint = o.tint || WHITE;
+  walls(style, [{ y: y0, p }, { y: y1, p }], tint);
+  if (o.bottom) lid('dark', p, y0, ROOF, true);
+  roof(p, y1, o.par);
+  if (p.length === 4) for (let j = 0; j < 4; j++) {
+    const a = p[j], b = p[(j + 1) % 4], dx = b[0] - a[0], dz = b[1] - a[1], l = hypot(dx, dz);
+    faces.push({ x: (a[0] + b[0]) / 2, z: (a[1] + b[1]) / 2, nx: dz / l, nz: -dx / l, w: l, y0, y1, id: o.id ?? -1 });
+  }
+}
+const shops = p => band('shop', p, G0, BASE, [2.8, 2.6, 2.4], 80);
+
+/* repeated parts, collected here and drawn as instances */
+const inst = { box: [], cyl: [], lamp: [], pillar: [], plinth: [] };
+const put = (k, x, y, z, sx, sy, sz, yaw = 0) => inst[k].push([x, y, z, sx, sy, sz, yaw]);
+const yawOf = (dx, dz) => Math.atan2(-dz, dx);
+const beacons = [[], []];
+const beacon = (x, y, z) => beacons[rnd() < .5 ? 0 : 1].push([x, y, z]);
+
+const AMBER = [3.2, 1.45, .42], GOLD = [2.6, 1.6, .8], BLUE = [.35, .95, 3.4];
+const tintOf = () => { const v = rr(.45, 1.15); return rnd() < .25 ? [v * .8, v * .9, v * 1.15] : [v * 1.08, v, v * .92]; };
+
+// A flat roof has four free slots, one per quarter, so roof parts never touch each other or the centre mast.
+const flat = (x, z, y, hw, hd, rot = 0) => ({ x, z, y, hw, hd, rot, free: [0, 1, 2, 3] });
+const slot = (r, i) => { const a = (i & 1 ? .5 : -.5) * r.hw, b = (i & 2 ? .5 : -.5) * r.hd; return [r.x + a * cos(r.rot) - b * sin(r.rot), r.z + a * sin(r.rot) + b * cos(r.rot)]; };
+function machines(r, chance = .8) {
+  for (const i of r.free) {
+    if (rnd() > chance) continue;
+    const [x, z] = slot(r, i), sx = r.hw * rr(.3, .62), sz = r.hd * rr(.3, .62), t = rnd();
+    if (t < .7) {
+      const h = rr(1.4, 3.4); put('box', x, r.y, z, sx, h, sz, -r.rot);
+      const f = min(sx, sz) * .55; if (f > 1) put('cyl', x, r.y + h, z, f, .6, f);          // fan housing on the unit
+    } else { const d = min(sx, sz); put('cyl', x, r.y, z, d, rr(2.5, 4.5), d); }
+  }
+  r.free = [];
+}
+function spire(r, L, w) { rod('dark', [r.x, r.y, r.z], [r.x, r.y + L * .45, r.z], w, w * .55, TRIM); rod('dark', [r.x, r.y + L * .45, r.z], [r.x, r.y + L, r.z], w * .3, w * .12, TRIM); beacon(r.x, r.y + L, r.z); beacon(r.x, r.y + L * .45, r.z); }
+function antennas(r, L) { for (let k = 0; k < 2 && r.free.length; k++) { const i = r.free.splice(ri(0, r.free.length - 1), 1)[0], [x, z] = slot(r, i), l = L * (k ? .6 : 1); rod('dark', [x, r.y, z], [x, r.y + l, z], .9, .35, TRIM); for (const h of [.35, .6]) rod('dark', [x - 1.3, r.y + l * h, z], [x + 1.3, r.y + l * h, z], .3, .3, TRIM); beacon(x, r.y + l, z); } }
+
+/* ───────────────────────── highways (planned first so buildings keep clear) ───────────────────────── */
+function makeCurve(f, y, step = 3) {
+  const N = 3000, P = [], L = [0];
+  for (let i = 0; i <= N; i++) { P.push(f(i / N * 2 * PI)); if (i) L.push(L[i - 1] + hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1])); }
+  const len = L[N], n = round(len / step), pts = []; let k = 0;
+  for (let i = 0; i < n; i++) { const s = i / n * len; while (L[k + 1] < s) k++; const t = (s - L[k]) / (L[k + 1] - L[k]); pts.push([P[k][0] + (P[k + 1][0] - P[k][0]) * t, P[k][1] + (P[k + 1][1] - P[k][1]) * t]); }
+  const h = pts.map((_, i) => { const a = pts[(i + n - 1) % n], b = pts[(i + 1) % n], l = hypot(b[0] - a[0], b[1] - a[1]); return [(b[0] - a[0]) / l, (b[1] - a[1]) / l]; });
+  return { pts, h, n, len, y };
+}
+const HW = [
+  makeCurve(t => { const r = 336 + 9 * sin(3 * t); return [r * cos(t), r * sin(t)]; }, 18),
+  makeCurve(t => { const r = 485 + 185 * cos(2 * t); return [r * cos(t), r * sin(t)]; }, 37),
+];
+const nearHW = (x, z, hw, hd, m) => HW.some(c => { for (let i = 0; i < c.n; i += 2) { const p = c.pts[i], dx = max(abs(p[0] - x) - hw, 0), dz = max(abs(p[1] - z) - hd, 0); if (dx * dx + dz * dz < m * m) return true; } return false; });
+
+for (const c of HW) {
+  // deck cross-section, clockwise when looking along the road: [side, height]
+  const S = [[-8.5, -1.5], [-8.5, .9], [-8.1, .9], [-8.1, 0], [8.1, 0], [8.1, .9], [8.5, .9], [8.5, -1.5], [-8.5, -1.5]];
+  const at = (i, o, h) => { const p = c.pts[i], d = c.h[i]; return [p[0] - d[1] * o, c.y + h, p[1] + d[0] * o]; };
+  const strip = (name, a, b, col) => { for (let i = 0; i < c.n; i++) { const j = (i + 1) % c.n, v0 = i / 8, v1 = (i + 1) / 8; quad(name, at(i, ...a), at(i, ...b), at(j, ...b), at(j, ...a), [0, v0, 1, v0, 1, v1, 0, v1], col); } };
+  for (let k = 0; k < 8; k++) strip(k === 3 ? 'road' : 'dark', S[k], S[k + 1], TRIM);
+  strip('glow', [-8.62, -.55], [-8.62, -.2], [2.2, .95, .26]); strip('glow', [8.62, -.2], [8.62, -.55], [2.2, .95, .26]);
+  strip('glow', [-8.62, -.2], [-8.5, -.2], [2.2, .95, .26]); strip('glow', [8.5, -.2], [8.62, -.2], [2.2, .95, .26]);
+  // pillars: only where they stand on a block, never in a road or through the other deck
+  let last = -99;
+  for (let i = 0; i < c.n; i++) {
+    if (i - last < 10) continue; const p = c.pts[i];
+    if (inStreet(p[0], p[1], 3)) continue;
+    const other = HW.find(q => q !== c);
+    if (other.y < c.y && other.pts.some(q => hypot(q[0] - p[0], q[1] - p[1]) < 14)) continue;
+    put('pillar', p[0], G0, p[1], 2.6, c.y - 1.5 - G0 - 1.2, 2.6);
+    put('box', p[0], c.y - 2.7, p[1], 3, 1.2, 13, yawOf(c.h[i][0], c.h[i][1])); last = i;
+  }
+  for (let i = 0; i < c.n; i += 11) { const s = (i / 11) % 2 ? 1 : -1, q = at(i, 8.3 * s, .9), d = c.h[i]; put('lamp', q[0], q[1], q[2], 1, .8, 1, yawOf(d[1] * s, -d[0] * s)); }
+}
+
+/* ───────────────────────── towers ───────────────────────── */
+/* every design returns { rad: half-width that is solid at any height, maxY: highest safe bridge, top: flat roof or null } */
+const sq = Math.SQRT1_2;
+const D = {
+  stepped(x, z, y0, h, s, W, o) {
+    let y = y0, r = s, id = o.id; const n = o.n;
+    const shape = k => o.sides === 4 ? cham(x, z, k, k * (o.e || 1), k * .16) : ngon(x, z, o.sides, k, PI / o.sides);
+    for (let i = 0; i < n; i++) {
+      const y1 = i === n - 1 ? h : snap(y0 + (h - y0) * (1 - Math.pow(1 - (i + 1) / n, 1.35))), p = shape(r);
+      prism(W, p, y, y1, { tint: o.tint, id }); if (o.edge && i % 2 === n % 2) halo(p, y1 - 1.4, .8, o.edge);
+      y = y1; if (i < n - 1) r *= o.k;
+    }
+    const q = r * .62; return { rad: () => q, maxY: h - 8, top: flat(x, z, h, q, q * (o.e || 1)) };
+  },
+  twist(x, z, y0, h, s, W, o) {
+    const n = ceil((h - y0) / 7.2), rings = [], f = t => s * (1 - o.taper * t);
+    for (let i = 0; i <= n; i++) { const t = i / n; rings.push({ y: y0 + (h - y0) * t, p: ngon(x, z, o.sides, f(t), o.rot + o.turn * t, o.e || 1) }); }
+    walls(W, rings, o.tint); roof(rings[n].p, h);
+    if (o.edge) for (let j = 0; j < o.sides; j += o.every || 1) for (let i = 0; i < n; i++) { const a = rings[i], b = rings[i + 1]; rod('glow', [a.p[j][0], a.y, a.p[j][1]], [b.p[j][0], b.y, b.p[j][1]], .75, .75, o.edge); }
+    const ins = cos(PI / o.sides) * (o.e || 1), q = f(1) * ins * sq * .95;
+    return { rad: y => f((y - y0) / (h - y0)) * ins, maxY: h - 8, top: flat(x, z, h, q, q, o.rot + o.turn) };
+  },
+  round(x, z, y0, h, s, W, o) {
+    const n = 40, prof = o.prof, m = 26, rings = [];
+    for (let i = 0; i <= m; i++) { const t = i / m; rings.push({ y: y0 + (h - y0) * t, p: ngon(x, z, n, s * prof(t), 0, o.e || 1) }); }
+    walls(W, rings, o.tint); roof(rings[m].p, h);
+    if (o.edge) for (let i = o.first || 4; i <= m; i += o.gap) halo(rings[i].p, rings[i].y - 1, .8, o.edge);
+    const e = o.e || 1, q = s * prof(1) * sq * .93 * e; let lo = 9; for (let i = 0; i <= m; i++) lo = min(lo, prof(i / m));
+    return { rad: () => s * lo * e * .97, maxY: h - 8, top: q > 3 ? flat(x, z, h, q, q) : { ...flat(x, z, h, q, q), free: [] } };
+  },
+  slim(x, z, y0, h, s, W, o) {
+    const w = s * .44, d = s * .8, p = rect(x, z, w, d); prism(W, p, y0, h, { tint: o.tint, id: o.id });
+    for (const a of [-1, 1]) { prism('w2l', rect(x, z + a * (d + 1.6), w * .45, 1.6), y0, h + 10.8, { tint: o.tint, par: 0 }); if (o.edge) for (const b of [-1, 1]) rod('glow', [x + b * w, y0, z + a * d], [x + b * w, h + 1.1, z + a * d], .7, .7, o.edge); }
+    return { rad: () => w, maxY: h - 8, top: flat(x, z, h, w - .8, d - .8) };
+  },
+  stack(x, z, y0, h, s, W, o) {
+    const n = o.n; let y = y0, px, pz, a, b;
+    for (let i = 0; i < n; i++) {
+      const y1 = i === n - 1 ? h : snap(y0 + (h - y0) * (i + 1) / n), t = 1 - i * .06; a = s * rr(.62, .82) * t; b = s * rr(.62, .82) * t; px = x + s * rr(-.15, .15); pz = z + s * rr(-.15, .15);
+      const p = rect(px, pz, a, b); prism(i % 2 && o.alt ? o.alt : W, p, y, y1, { tint: o.tint, bottom: i > 0, id: o.id }); if (o.edge && i % 2 === 0) halo(p, y1 - 1.2, .7, o.edge); y = y1;
+    }
+    return { rad: () => s * .3, maxY: h - 8, top: flat(px, pz, h, a - .8, b - .8) };
+  },
+  bundle(x, z, y0, h, s, W, o) {
+    const q = s / 3; let lo = 1e9, top;
+    for (let i = 0; i < 9; i++) {
+      const a = (i % 3) - 1, b = floor(i / 3) - 1, H = i === 4 ? h : snap(y0 + (h - y0) * o.hs[i]); lo = min(lo, H);
+      const X = x + a * 2 * q, Z = z + b * 2 * q; prism(W, rect(X, Z, q, q), y0, H, { tint: o.tint, id: o.id });
+      if (i === 4) top = flat(X, Z, H, q - .8, q - .8); else machines(flat(X, Z, H, q - .8, q - .8), .45);
+    }
+    if (o.edge) halo(rect(x, z, q, q), h - 1.5, .9, o.edge);
+    return { rad: () => s * .95, maxY: lo - 8, top };
+  },
+  wedge(x, z, y0, h, s, W, o) {
+    const w = s * .82, d = s * (o.d || .6), lo = snap(h - o.drop), p = rect(x, z, w, d), q = p.map((v, i) => [v[0], v[1], (i === 0 || i === 1) === o.flip ? h : lo]);
+    walls(W, [{ y: y0, p }, { y: lo, p }], o.tint); walls(W, [{ y: lo, p }, { y: h, p: q }], o.tint); lid('dark', q, h, ROOF);
+    if (o.edge) for (let j = 0; j < 4; j++) { const a = q[j], b = q[(j + 1) % 4]; rod('glow', [a[0], a[2], a[1]], [b[0], b[2], b[1]], .8, .8, o.edge); }
+    const hi = o.flip ? 1 : -1; beacon(x + hi * w, h + .6, z + d); beacon(x + hi * w, h + .6, z - d);
+    return { rad: () => d, maxY: lo - 8, top: null };
+  },
+  portal(x, z, y0, h, s, W, o) {
+    const m = snap(y0 + (h - y0) * .72), d = s * .58;
+    for (const a of [-1, 1]) walls(W, [{ y: y0, p: rect(x + a * s * .68, z, s * .28, d) }, { y: m, p: rect(x + a * s * .68, z, s * .28, d) }], o.tint);
+    const p = rect(x, z, s * .96, d); prism(W, p, m, h, { tint: o.tint, bottom: true, id: o.id }); halo(p, m, .9, o.edge); halo(p, h - 1.4, .8, o.edge);
+    return { rad: () => 0, maxY: 0, top: flat(x, z, h, s * .96 - .8, d - .8) };
+  },
+  split(x, z, y0, h, s, W, o) {
+    const a = snap(h * o.a), c = snap(a * .93);
+    prism(W, rect(x - s * .55, z, s * .4, s * .85), y0, h, { tint: o.tint, id: o.id }); prism(W, rect(x + s * .55, z, s * .4, s * .85), y0, a, { tint: o.tint, id: o.id });
+    prism(o.core, rect(x, z, s * .16, s * .7), y0, c, { tint: o.tint });
+    machines(flat(x + s * .55, z, a, s * .4 - .8, s * .85 - .8));
+    return { rad: () => s * .68, maxY: c - 8, top: flat(x - s * .55, z, h, s * .4 - .8, s * .85 - .8) };
+  },
+  drums(x, z, y0, h, s, W, o) {
+    const r = s * .55, core = ngon(x, z, 28, r); prism('w5h', core, y0, h, { tint: o.tint });
+    for (let y = y0 + FL * 2; y + o.d * FL < h - 4; y += (o.d + 2) * FL) { const p = ngon(x, z, 40, s * (1 - .28 * (y - y0) / (h - y0))); prism(W, p, y, y + o.d * FL, { tint: o.tint, bottom: true }); if (o.edge) halo(p, y, .7, o.edge); }
+    return { rad: () => r * .95, maxY: h - 8, top: flat(x, z, h, r * sq * .92, r * sq * .92) };
+  },
+  cross(x, z, y0, h, s, W, o) {
+    const w = s * .37, m = snap(h * o.a); prism(W, rect(x, z, s, w, o.rot), y0, h, { tint: o.tint, id: o.id }); prism(W, rect(x, z, w, s, o.rot), y0, m, { tint: o.tint, id: o.id });
+    if (o.edge) for (const a of [-1, 1]) for (const b of [-1, 1]) { const q = local(x, z, [[a * s, b * w]], o.rot)[0]; rod('glow', [q[0], y0, q[1]], [q[0], h + 1.1, q[1]], .7, .7, o.edge); }
+    return { rad: () => w * .97, maxY: m - 8, top: flat(x, z, h, s - .8, w - .8, o.rot) };
+  },
+  wings(x, z, y0, h, s, W, o) { // three wings stepping up in a spiral around a core
+    const r = s * .4, N = 6; prism(W, ngon(x, z, 6, r, PI / 6), y0, h, { tint: o.tint });
+    for (let w = 0; w < 3; w++) {
+      let y = y0; for (let k = 0; k < N; k++) {
+        const y1 = snap(y0 + (h - y0) * (k * 3 + w + 1) / (N * 3 + 1.5)), L = s * (1 - k * .115), p = local(x, z, [[L, -s * .2], [L, s * .2], [0, s * .2], [0, -s * .2]], o.rot + w * 2 * PI / 3);
+        prism(W, p, y, y1, { tint: o.tint }); if (o.edge && k % 2 === 1) { const a = p[0], b = p[1]; rod('glow', [a[0], y1 + .6, a[1]], [b[0], y1 + .6, b[1]], .8, .8, o.edge); } y = y1;
+      }
+    }
+    return { rad: () => r * .84, maxY: h * .8, top: flat(x, z, h, r * .58, r * .58) };
+  },
+};
+const tw = PI / 180;
+// [design, windows, options, crown]. 32 rows, one per centre block, each different.
+const PLAN = [
+  ['wings',   'w0h', { rot: .5, edge: GOLD }, 'spire', 418],
+  ['twist',   'w1h', { sides: 4, turn: 95 * tw, taper: .22, rot: .3, edge: AMBER }, 'beam', 372],
+  ['stepped', 'w2h', { sides: 4, n: 6, k: .84, edge: GOLD }, 'spire', 392],
+  ['round',   'w5h', { prof: t => .82 + .2 * sin(t * PI) - .42 * t * t, edge: AMBER, gap: 6 }, 'beam', 338],
+  ['bundle',  'w0h', { hs: [.55, .82, .68, .9, 1, .74, .6, .94, .5], edge: AMBER }, 'antennas'],
+  ['twist',   'w2h', { sides: 3, turn: 70 * tw, taper: .3, rot: 1.2, edge: BLUE }, 'beam'],
+  ['split',   'w1h', { a: .86, core: 'w5h' }, 'antennas'],
+  ['round',   'w2h', { prof: t => .34 + .66 * Math.pow(1 - t, 1.8), edge: null }, 'needle'],
+  ['drums',   'w1h', { d: 5, edge: AMBER }, 'spire'],
+  ['wedge',   'w0h', { drop: 46, flip: true, edge: BLUE }, null],
+  ['slim',    'w5h', { edge: AMBER }, 'beam'],
+  ['cross',   'w2h', { a: .84, rot: 0, edge: GOLD }, 'spire'],
+  ['stepped', 'w0h', { sides: 8, n: 5, k: .82, edge: AMBER }, 'beam'],
+  ['stack',   'w1h', { n: 6, alt: 'w0h', edge: AMBER }, 'antennas'],
+  ['twist',   'w0h', { sides: 5, turn: -85 * tw, taper: .34, rot: 0, edge: null }, 'spire'],
+  ['portal',  'w1h', { edge: AMBER }, 'antennas'],
+  ['round',   'w0h', { prof: t => .74 + 1.02 * (t - .5) * (t - .5), edge: BLUE, first: 26, gap: 9 }, 'spire'],
+  ['cross',   'w1h', { a: .72, rot: PI / 4, edge: null }, 'antennas'],
+  ['slim',    'w2h', { edge: null }, 'spire'],
+  ['twist',   'w5h', { sides: 24, e: .62, turn: 130 * tw, taper: .12, rot: 0, edge: null }, 'antennas'],
+  ['wedge',   'w1h', { drop: 28, d: .78, flip: false, edge: AMBER }, null],
+  ['stack',   'w0h', { n: 4, edge: null }, 'spire'],
+  ['bundle',  'w2h', { hs: [.9, .6, .8, .5, 1, .55, .72, .64, .95], edge: null }, 'spire'],
+  ['drums',   'w4h', { d: 3, edge: BLUE }, 'antennas'],
+  ['stepped', 'w5h', { sides: 6, n: 3, k: .74, edge: null }, 'antennas'],
+  ['split',   'w0h', { a: .7, core: 'w4h' }, 'spire'],
+  ['round',   'w1h', { prof: () => .92, edge: GOLD, gap: 11, first: 4 }, 'antennas'],
+  ['twist',   'w1h', { sides: 6, turn: 42 * tw, taper: .05, rot: .2, edge: AMBER, every: 2 }, 'spire'],
+  ['portal',  'w2h', { edge: GOLD }, 'spire'],
+  ['wings',   'w1h', { rot: 1.4, edge: null }, 'antennas'],
+  ['stepped', 'w3h', { sides: 4, e: .7, n: 4, k: .8, edge: null }, 'spire'],
+  ['cross',   'w0h', { a: .93, rot: .3, edge: null }, 'antennas'],
+];
+const XS = [55.5, 119.5]; for (let x = 200; x <= 1000; x += 80) XS.push(x);
+const blocks = [];
+for (const ax of XS) for (const sx of [-1, 1]) for (let z = -1000; z <= 1000; z += 80) blocks.push({ x: ax * sx, z, r: hypot(ax, z) });
+blocks.sort((a, b) => a.r - b.r);
+const CORE = 245, towers = [], beamSpots = [];
+
+for (let z = -1000; z <= 1000; z += 80) for (const s of [-1, 1]) { put('plinth', s * 87.5, 0, z, 127, G0, 62); for (let x = 200; x <= 1000; x += 80) put('plinth', s * x, 0, z, 62, G0, 62); }
+
+const core = blocks.filter(b => b.r < CORE);
+core.forEach((b, i) => {
+  const [name, W, opt, crown, fixed] = PLAN[i % PLAN.length];
+  const h = snap(fixed || (98 + 285 * Math.exp(-((b.r / 150) ** 2))) * rr(.88, 1.14)), tint = tintOf();
+  const pod = BASE + FL * ri(2, 5), P = rect(b.x, b.z, 29.5, 29.5);
+  shops(P); prism('w' + pick([0, 1, 5]) + 'h', P, BASE, pod, { tint, id: i }); if (i % 3 === 0) halo(P, pod - .9, .5, [1.7, .75, .22]);
+  const t = D[name](b.x, b.z, pod, h, name === 'slim' ? 28 : 25, W, { ...opt, tint, id: i });
+  Object.assign(t, { x: b.x, z: b.z, id: i, h, pod }); towers.push(t);
+  if (t.top) {
+    const m = min(t.top.hw, t.top.hd);
+    if (crown === 'needle') spire(t.top, 46, m * .36);
+    if (crown === 'spire') spire(t.top, rr(26, 46) * (h > 300 ? 1.35 : 1), min(3.4, m * .4));
+    if (crown === 'antennas') antennas(t.top, rr(16, 30));
+    if (crown === 'beam') { const s = t.top.free.splice(1, 1)[0], [x, z] = slot(t.top, s); put('cyl', x, h, z, 3.4, 2, 3.4); beamSpots.push([x, h + 2, z, x - t.top.x, z - t.top.z]); }
+    machines(t.top, .95);
+  }
+});
+
+/* bridges: both ends finish inside solid tower, at heights the flying lanes never use */
+const bridged = new Set(); let nBridge = 0;
+for (const a of towers) for (const b of towers) {
+  const dx = b.x - a.x, dz = b.z - a.z;
+  const alongX = dz === 0 && dx > 0 && (dx < 112), alongZ = dx === 0 && dz === 80;
+  if (!alongX && !alongZ) continue;
+  const avenue = alongX && a.x < 0 && b.x > 0, top = min(a.maxY, b.maxY), low = max(a.pod, b.pod) + 8;
+  if (rnd() > (avenue ? .8 : .42)) continue;
+  const ys = []; for (let y = 52.5; y < min(top, 215); y += 15) if (y > low) ys.push(y);
+  if (!ys.length) continue;
+  const y = pick(ys), ea = max(1, a.rad(y) - 1.5), eb = max(1, b.rad(y) - 1.5), w = 2.8;
+  const p0 = alongX ? a.x + ea : a.z + ea, p1 = alongX ? b.x - eb : b.z - eb, c = (p0 + p1) / 2, L = (p1 - p0) / 2;
+  const P = alongX ? rect(c, a.z, L, w) : rect(a.x, c, w, L);
+  walls('w5h', [{ y: y - 2.4, p: P }, { y: y + 2.2, p: P }], WHITE); lid('dark', P, y + 2.2, ROOF); lid('dark', P, y - 2.4, ROOF, true);
+  for (const s of [-1, 1]) { const q = alongX ? [[p0, y - 2.5, a.z + s * w], [p1, y - 2.5, a.z + s * w]] : [[a.x + s * w, y - 2.5, p0], [a.x + s * w, y - 2.5, p1]]; rod('glow', q[0], q[1], .5, .5, nBridge % 4 === 3 ? BLUE : AMBER); }
+  bridged.add(a.id); bridged.add(b.id); nBridge++;
+}
+
+/* smaller buildings around the centre */
+for (const b of blocks) {
+  if (b.r < CORE) continue;
+  const mid = b.r < 470, f = max(0, 1 - (b.r - CORE) / 260);
+  const [nx, nz] = mid ? pick([[1, 1], [2, 1], [1, 2], [2, 2], [2, 2]]) : pick([[2, 2], [2, 3], [3, 2], [3, 3], [2, 2]]);
+  for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) {
+    const cw = 60 / nx, cd = 60 / nz, w = cw / 2 - rr(.8, 2.6), d = cd / 2 - rr(.8, 2.6), x = b.x - 30 + cw * (i + .5), z = b.z - 30 + cd * (j + .5);
+    if (rnd() < .03 || nearHW(x, z, w, d, 11)) continue;
+    const h = snap(mid ? 26 + (34 + 92 * f) * Math.pow(rnd(), 1.3) : 10 + 33 * Math.pow(rnd(), 2));
+    const W = 'w' + (rnd() < .035 ? 4 : pick(mid ? [0, 0, 1, 2, 3, 5] : [0, 1, 2, 3, 3, 3])) + (rnd() < (mid ? .55 : .35) ? 'h' : 'l'), tint = tintOf(), k = rnd();
+    let P = rect(x, z, w, d), rw = w, rd = d, top = h;
+    if (k < .1 && abs(w - d) < 3) { const r = min(w, d); P = ngon(x, z, 18, r); rw = rd = r * sq; }
+    else if (k < .24) P = cham(x, z, w, d, min(w, d) * .3);
+    shops(P);
+    if (h > 34 && k > .4) { // set-back upper part
+      const m = snap(h * rr(.45, .75)), s = rr(.6, .82); prism(W, P, BASE, m, { tint }); rw = w * s; rd = d * s;
+      prism(W, rect(x, z, rw, rd), m, max(h, m + FL), { tint }); top = max(h, m + FL);
+    } else prism(W, P, BASE, h, { tint, par: b.r > 760 ? 0 : 1.1 });
+    const R = flat(x, z, top, rw * .88, rd * .88);
+    if (top > 62) antennas(R, rr(8, 17)); else if (!mid && rnd() < .05) antennas(R, 7);
+    if (mid && k >= .24 && rnd() < .06) halo( // square bands only on square buildings
+rect(x, z, rw, rd), top - 1.2, .7, pick([AMBER, AMBER, GOLD, BLUE]));
+    machines(R, b.r > 700 ? .5 : .8);
+  }
+}
+
+/* abstract light panels: fixed on flat walls that face a road, never on a tower with a bridge */
+{
+  const ok = faces.filter(f => f.w > 13 && f.y1 - f.y0 > 22 && !bridged.has(f.id) && hypot(f.x, f.z) < 620 && inStreet(f.x + f.nx * 14, f.z + f.nz * 14, -2) && (abs(f.nx) > .99 || abs(f.nz) > .99));
+  ok.sort((a, b) => a.w * 7919 % 1 - b.w * 7919 % 1);
+  const onAvenue = f => abs(f.x) < 34 && abs(f.nx) > .99;
+  [...ok.filter(onAvenue).slice(0, 18), ...ok.filter(f => !onAvenue(f)).slice(0, 26)].forEach((f, i) => {
+    const w = min(20, f.w * rr(.4, .72)), h = min((f.y1 - f.y0) * .62, w * rr(.9, 2.4)), y = f.y0 + (f.y1 - f.y0) * rr(.42, .52), rx = f.nz, rz = -f.nx;
+    put('box', f.x + f.nx * .22, y - h / 2 - .5, f.z + f.nz * .22, w + 1, h + 1, .5, yawOf(rx, rz));
+    const X = f.x + f.nx * .62, Z = f.z + f.nz * .62, u = (i % 4) / 4 + .004, v = (floor(i / 4) % 4) / 4 + .004, e = .242;
+    quad('panel', [X - rx * w / 2, y - h / 2, Z - rz * w / 2], [X + rx * w / 2, y - h / 2, Z + rz * w / 2], [X + rx * w / 2, y + h / 2, Z + rz * w / 2], [X - rx * w / 2, y + h / 2, Z - rz * w / 2], [u, v, u + e, v, u + e, v + e, u, v + e]);
+  });
+}
+
+/* street lamps stand on the pavement edge, arm over the road; the light pools in the street textures sit under them */
+for (let k = -13; k <= 12; k++) for (const o of [20, 60]) { const z = k * 80 + o; if (abs(z) < 1030) for (const s of [-1, 1]) put('lamp', s * 24.5, G0, z, 1.5, 1.35, 1.5, yawOf(-s, 0)); }
+for (let k = -7; k <= 7; k++) {
+  for (let x = 160; x <= 560; x += 80) for (const m of [-1, 1]) for (const s of [-1, 1]) for (const o of [-20, 20]) put('lamp', m * x + s * 9.5, G0, k * 80 + o, 1, 1, 1, yawOf(-s, 0));
+  for (const x of [60, 100, 140, 180, 220, 260, 300, 340, 380, 420, 460, 500, 540]) for (const m of [-1, 1]) for (const s of [-1, 1]) put('lamp', m * x, G0, k * 80 + s * 9.5, 1, 1, 1, yawOf(0, -s));
+}
+put('box', 0, 0, 0, 1.1, .8, 2020); // avenue median, ends before the cars turn around
+rod('glow', [0, .85, -1010], [0, .85, 1010], .3, .3, [1.5, .62, .16]);
+
+/* ───────────────────────── materials and scene objects ───────────────────────── */
+const MAT = {};
+WIN.forEach((w, i) => { for (const [k, e] of [['h', 4.0], ['l', 2.3]]) MAT['w' + i + k] = new T.MeshStandardMaterial({ map: winTex[i].di, lightMap: riseTex, lightMapIntensity: 34, emissiveMap: winTex[i].em, emissive: 0xffffff, emissiveIntensity: e, roughness: .34, metalness: .55, vertexColors: true }); });
+MAT.dark = new T.MeshStandardMaterial({ color: 0x3a3836, roughness: .6, metalness: .3, vertexColors: true, lightMap: riseTex, lightMapIntensity: 34 });
+MAT.glow = new T.MeshBasicMaterial({ vertexColors: true });
+MAT.shop = new T.MeshBasicMaterial({ map: shopTex, vertexColors: true });
+MAT.road = new T.MeshBasicMaterial({ map: hwTex, color: new T.Color(2.4, 2.2, 2) });
+MAT.panel = new T.MeshBasicMaterial({ map: panelTex, color: new T.Color(1.7, 1.7, 1.7) });
+function geo(k, lit) {
+  const g = new T.BufferGeometry(), n = k.p.length / 3;
+  g.setAttribute('position', new T.Float32BufferAttribute(k.p, 3)); g.setAttribute('normal', new T.Float32BufferAttribute(k.n, 3));
+  g.setAttribute('uv', new T.Float32BufferAttribute(k.u, 2)); g.setAttribute('color', new T.Float32BufferAttribute(k.c, 3));
+  if (lit) { // height above the street picks the light-map row; surfaces facing up catch less street light
+    const r = new Float32Array(n * 2);
+    for (let i = 0; i < n; i++) { r[i * 2] = (k.p[i * 3] + k.p[i * 3 + 2]) / 40; r[i * 2 + 1] = (k.p[i * 3 + 1] + (k.n[i * 3 + 1] > .5 ? 45 : 0)) / RISE; }
+    g.setAttribute('uv1', new T.BufferAttribute(r, 2));
+  }
+  g.setIndex(new T.BufferAttribute(n > 65535 ? new Uint32Array(k.i) : new Uint16Array(k.i), 1)); return g;
+}
+for (const n in B) { root.add(new T.Mesh(geo(B[n], !!MAT[n].lightMap), MAT[n])); delete B[n]; }
+
+// little models made of coloured boxes, front = +x
+function model(parts) {
+  const name = '_tmp';
+  for (const [x, y, z, sx, sy, sz, col] of parts) {
+    const X = [x - sx / 2, x + sx / 2], Y = [y, y + sy], Z = [z - sz / 2, z + sz / 2], P = (a, b, c) => [X[a], Y[b], Z[c]];
+    quad(name, P(1, 0, 1), P(1, 0, 0), P(1, 1, 0), P(1, 1, 1), NOUV, col); quad(name, P(0, 0, 0), P(0, 0, 1), P(0, 1, 1), P(0, 1, 0), NOUV, col);
+    quad(name, P(0, 0, 1), P(1, 0, 1), P(1, 1, 1), P(0, 1, 1), NOUV, col); quad(name, P(1, 0, 0), P(0, 0, 0), P(0, 1, 0), P(1, 1, 0), NOUV, col);
+    quad(name, P(0, 1, 1), P(1, 1, 1), P(1, 1, 0), P(0, 1, 0), NOUV, col); quad(name, P(0, 0, 0), P(1, 0, 0), P(1, 0, 1), P(0, 0, 1), NOUV, col);
+  }
+  const g = geo(B[name]); delete B[name]; return g;
+}
+const m4 = new T.Matrix4(), qt = new T.Quaternion(), v1 = new T.Vector3(), v2 = new T.Vector3(), up = new T.Vector3(0, 1, 0);
+function instances(list, g, mat, parent = root) {
+  const m = new T.InstancedMesh(g, mat, list.length);
+  list.forEach((a, i) => m.setMatrixAt(i, m4.compose(v1.set(a[0], a[1], a[2]), qt.setFromAxisAngle(up, a[6] || 0), v2.set(a[3], a[4], a[5]))));
+  m.frustumCulled = false; parent.add(m); return m;
+}
+const unitBox = new T.BoxGeometry(1, 1, 1).translate(0, .5, 0), unitCyl = new T.CylinderGeometry(.5, .5, 1, 10).translate(0, .5, 0);
+const metal = new T.MeshStandardMaterial({ color: 0x2b2927, roughness: .55, metalness: .45 });
+const roofGroup = new T.Group(); scene.add(roofGroup); // rooftops can never be seen in a street reflection, so they stay out of it
+instances(inst.box, unitBox, metal, roofGroup); instances(inst.cyl, unitCyl, metal, roofGroup); instances(inst.pillar, unitCyl, metal);
+instances(inst.plinth, unitBox, new T.MeshBasicMaterial({ color: new T.Color(.075, .032, .010) }));
+const pole = [.012, .01, .009];
+instances(inst.lamp, model([[0, 0, 0, .2, 7.5, .2, pole], [.9, 7.3, 0, 1.8, .16, .16, pole], [1.75, 7.1, 0, .9, .2, .42, [7, 3.5, 1.2]]]), MAT.glow);
+
+const points = (list, size, col, dy = 0) => {
+  const g = new T.BufferGeometry(); g.setAttribute('position', new T.Float32BufferAttribute(list.flatMap(p => [p[0], p[1] + dy, p[2]]), 3));
+  const m = new T.Points(g, new T.PointsMaterial({ map: softTex, size, color: new T.Color(...col), blending: T.AdditiveBlending, transparent: true, depthWrite: false, fog: false })); m.frustumCulled = false; root.add(m); return m;
+};
+points(inst.lamp.map(l => { const r = 1.75 * l[3]; return [l[0] + cos(l[6]) * r, l[1] + 7.1 * l[4], l[2] - sin(l[6]) * r]; }), 13, [.75, .34, .1]);
+const ball = new T.SphereGeometry(1, 10, 8);
+const blink = beacons.map(l => ({ b: instances(l.map(p => [p[0], p[1], p[2], .9, .9, .9, 0]), ball, new T.MeshBasicMaterial({ color: new T.Color(6, .3, .12) })), p: points(l, 34, [1.1, .05, .02]) }));
+
+/* light: a faint cool sky, warm street glow, and a small coded environment for the glass to reflect */
+scene.add(new T.HemisphereLight(0x1d2c52, 0xff8a3a, .9));
+const moon = new T.DirectionalLight(0x5f86d8, .35); moon.position.set(-.6, .8, -.5); scene.add(moon);
+{
+  const e = new T.Scene(), box = (x, y, z, sx, sy, sz, r, g, b) => { const m = new T.Mesh(new T.BoxGeometry(sx, sy, sz), new T.MeshBasicMaterial({ color: new T.Color(r, g, b), side: T.DoubleSide })); m.position.set(x, y, z); e.add(m); };
+  box(0, -9, 0, 60, .5, 60, .5, .2, .055);
+  for (let i = 0; i < 22; i++) { const a = i / 22 * 2 * PI, h = rr(3, 15), k = rr(.25, 1.7), cool = i % 9 === 4; box(26 * cos(a), h / 2 - 8, 26 * sin(a), rr(2, 5), h, rr(2, 5), cool ? .12 * k : k, cool ? .3 * k : k * .42, cool ? k : k * .12); }
+  const pm = new T.PMREMGenerator(renderer); scene.environment = pm.fromScene(e, .02).texture; scene.environmentIntensity = 1; pm.dispose();
+}
+
+/* wet ground: a dark, partly see-through surface over the blurred mirror image of the city */
+{
+  const flatQ = (name, x0, x1, z0, z1, f) => quad(name, [x0, 0, z1], [x1, 0, z1], [x1, 0, z0], [x0, 0, z0], [...f(x0, z1), ...f(x1, z1), ...f(x1, z0), ...f(x0, z0)]);
+  const st = (x, z) => [x / 80 + .5, z / 80 + .5], av = (x, z) => [x / 48 + .5, z / 80 + .5], E = 1049, F = 5000;
+  flatQ('g', 24, E, -E, E, st); flatQ('g', -E, -24, -E, E, st); flatQ('a', -24, 24, -E, E, av);
+  flatQ('o', -F, F, E, F, st); flatQ('o', -F, F, -F, -E, st); flatQ('o', E, F, -E, E, st); flatQ('o', -F, -E, -E, E, st);
+  const wet = noiseTex(512, 6, 5, n => .30 + 2.6 * (n - .40), false), w2 = wet.clone(); // low = puddle = more mirror
+  wet.repeat.set(.83, .83); w2.repeat.set(.5, .83); w2.needsUpdate = true;
+  const M = (map, alphaMap) => new T.MeshBasicMaterial({ map, alphaMap, transparent: true, opacity: .9, color: new T.Color(2, 1.8, 1.6) });
+  for (const [n, m] of [['g', M(streetTex, wet)], ['a', M(avenueTex, w2)], ['o', new T.MeshBasicMaterial({ color: 0 })]]) { const o = new T.Mesh(geo(B[n]), m); o.renderOrder = -50; groundGroup.add(o); delete B[n]; }
+}
+
+/* thin orange fog, a few soft sheets that drift between the buildings */
+const fogTex = noiseTex(256, 4, 5, n => .5 + 2.6 * (n - .5), false), sheets = [];
+for (let i = 0; i < 5; i++) {
+  const g = new T.PlaneGeometry(2100, 2100, 30, 30).rotateX(-PI / 2), p = g.attributes.position, c = new Float32Array(p.count * 3);
+  for (let k = 0; k < p.count; k++) { const x = p.getX(k), z = p.getZ(k), d = hypot(x, z), v = (.35 + .85 * Math.exp(-((d / 420) ** 2))) * max(0, 1 - (max(abs(x), abs(z)) / 1050) ** 4); c.set([v, v * .4, v * .11], k * 3); }
+  g.setAttribute('color', new T.BufferAttribute(c, 3));
+  const t = fogTex.clone(); t.needsUpdate = true; t.repeat.set(3.2, 3.2); t.offset.set(rnd(), rnd());
+  const m = new T.Mesh(g, new T.MeshBasicMaterial({ map: t, vertexColors: true, blending: T.AdditiveBlending, transparent: true, depthWrite: false, side: T.DoubleSide, fog: false, opacity: .055 * (1 - i * .14) }));
+  m.position.y = 3 + i * 6 + i * i * .6; airGroup.add(m); sheets.push([t, rr(-.004, .004), rr(.002, .006)]);
+}
+// Glowing fog banks standing one behind the other. They turn with the camera, so every row of buildings gets a lit layer behind it.
+const banks = new T.Group(); airGroup.add(banks);
+[[-760, .17], [-520, .15], [-300, .13], [-130, .11], [50, .08], [230, .045]].forEach(([z, o]) => {
+  const t = fogTex.clone(); t.needsUpdate = true; t.repeat.set(5, .4); t.offset.set(rnd(), rnd());
+  const m = new T.Mesh(new T.PlaneGeometry(3200, 210).translate(0, 105, 0), new T.MeshBasicMaterial({ map: t, alphaMap: bankTex, color: new T.Color(1, .40, .11), opacity: o, blending: T.AdditiveBlending, transparent: true, depthWrite: false, fog: false }));
+  m.position.z = z; banks.add(m); sheets.push([t, rr(.002, .005) * (rnd() < .5 ? -1 : 1), 0]);
+});
+// warm glow on the horizon all around, fading to pure black
+{
+  const m = new T.Mesh(new T.CylinderGeometry(2600, 2600, 1500, 48, 1, true).translate(0, 750, 0), new T.MeshBasicMaterial({ map: duskTex, color: HAZE, side: T.DoubleSide, fog: false, depthWrite: false }));
+  m.renderOrder = -90; m.frustumCulled = false; root.add(m);
+}
+
+/* light beams, each leaving a lamp housing on a tall roof and leaning away from its own mast */
+const beams = beamSpots.map(([x, y, z, ox, oz], i) => {
+  const g = new T.PlaneGeometry(1, 1, 6, 18).translate(0, .5, 0), p = g.attributes.position;
+  for (let k = 0; k < p.count; k++) { const h = p.getY(k); p.setXYZ(k, p.getX(k) * (3 + 34 * h), h * 460, 0); }
+  const m = new T.Mesh(g, new T.MeshBasicMaterial({ map: beamTex, color: i % 3 === 1 ? new T.Color(.16, .3, .75) : new T.Color(.75, .42, .17), blending: T.AdditiveBlending, transparent: true, depthWrite: false, side: T.DoubleSide, fog: false }));
+  m.matrixAutoUpdate = false; m.frustumCulled = false; root.add(m);
+  const l = hypot(ox, oz) || 1; return { m, o: new T.Vector3(x, y, z), ox: ox / l, oz: oz / l, k: i * 1.7 };
+});
+instances(beamSpots.map(b => [b[0], b[1], b[2], 2.6, .15, 2.6, 0]), unitCyl, new T.MeshBasicMaterial({ color: new T.Color(6, 4, 2.2) }));
+
+/* ───────────────────────── traffic ───────────────────────── */
+/* Each lane pair is one closed loop stored as a table, so nothing ever pops in or out.
+   North-south and east-west cars reach every crossing half a cycle apart, so they never drive through each other. */
+const LUT = (n, len, f) => { const d = new Float32Array(n * 5); for (let i = 0; i < n; i++) d.set(f(i / n * len), i * 5); return { d, n, len }; };
+function streetLoop(alongX, fixed, A, Bq, c0, cN, off, y) {
+  const r = off, F = alongX ? [1, 0] : [0, 1], R = [-F[1], F[0]], O = alongX ? [0, fixed] : [fixed, 0], turn = PI * r;
+  const Le = Bq - r - cN, Ls = c0 - A - r, dE = 2 * Le + turn, dS = 2 * Ls + turn, tE = ceil(dE / 80) * 80, tS = ceil(dS / 80) * 80, mid = cN - c0, len = 2 * mid + tE + tS;
+  const W = (a, l, ha, hl) => [O[0] + F[0] * a + R[0] * l, y, O[1] + F[1] * a + R[1] * l, F[0] * ha + R[0] * hl, F[1] * ha + R[1] * hl];
+  const end = (s, L, from, g) => { // g = +1 far end, -1 near end
+    if (s < L) return W(from + g * s, g * off, g, 0);
+    if (s < L + turn) { const q = (s - L) / r; return W(from + g * (L + r * sin(q)), g * off * cos(q), g * cos(q), -g * sin(q)); }
+    return W(from + g * (L - (s - L - turn)), -g * off, -g, 0);
+  };
+  return LUT(ceil(len / 1.5), len, t => {
+    if (t < mid) return W(c0 + t, off, 1, 0); t -= mid;
+    if (t < tE) return end(t / tE * dE, Le, cN, 1); t -= tE;
+    if (t < mid) return W(cN - t, -off, -1, 0); t -= mid;
+    return end(t / tS * dS, Ls, c0, -1);
+  });
+}
+const curveLoop = (c, off, back) => LUT(c.n, c.len, s => { const i = round(s / c.len * c.n) % c.n, j = back ? (c.n - i) % c.n : i, g = back ? -1 : 1, p = c.pts[j], hx = c.h[j][0] * g, hz = c.h[j][1] * g; return [p[0] - hz * off, c.y, p[1] + hx * off, hx, hz]; });
+
+const lanes = [], fly = [];
+const lane = (list, loop, speed, ph, gain = 1) => { if (ph.length) list.push({ ...loop, speed, gain, ph: Float32Array.from(ph) }); };
+const platoons = (len, shift) => { const p = []; for (let s = 0; s < len; s += 80) for (const o of [-7.5, 0, 7.5]) if (rnd() < .66) p.push(s + shift + o + rr(-.7, .7) + 80); return p; };
+const stream = (len, gap, spread) => { const p = []; let s = 0; while (s < len - gap) { p.push(s); s += gap + spread * rnd() * rnd(); } return p; };
+for (let x = 160; x <= 960; x += 80) for (const s of [-1, 1]) { const l = streetLoop(false, s * x, -1030, 1030, -960, 960, 2.8, .02); lane(lanes, l, 13, platoons(l.len, 0)); }
+for (let z = -960; z <= 960; z += 80) for (const s of [-1, 1]) { const l = s > 0 ? streetLoop(true, z, 27.2, 1030, 160, 960, 2.8, .02) : streetLoop(true, z, -1030, -27.2, -960, -160, 2.8, .02); lane(lanes, l, 13, platoons(l.len, 40)); }
+for (const o of [3.5, 7.5, 11.5, 15.5]) { const l = streetLoop(false, 0, -1030, 1030, -960, 960, o, .02); lane(lanes, l, 15 + o * .35, stream(l.len, 8.5, 11), 1.7); }
+for (const c of HW) for (const back of [false, true]) for (const o of [2.4, 6.0]) lane(lanes, curveLoop(c, o, back), 19 + o * .8, stream(c.len, 9, 14), 1.7);
+// flying lanes sit exactly above the streets. North-south uses 75, 105, 135 …, east-west 90, 120, 150; bridges sit between those heights.
+const flyer = (l, v, n) => lane(fly, l, v, Array.from({ length: n }, (_, i) => (i + rr(.1, .8)) * l.len / n));
+for (const y of [75, 105, 135, 165, 195]) flyer(streetLoop(false, 0, -560, 560, -480, 480, 9, y), rr(24, 36), 9);
+for (const x of [-160, 160]) for (const y of [75, 105, 135]) flyer(streetLoop(false, x, -560, 560, -480, 480, 4, y), rr(20, 32), 7);
+for (const z of [-160, -80, 0, 80, 160]) for (const y of [90, 120, 150]) flyer(streetLoop(true, z, -560, 560, -480, 480, 4, y), rr(20, 34), 6);
+
+const paint = [.010, .010, .013], WH = [11, 8.6, 5.6], RD = [11, .5, .14];
+const carGeo = model([[0, .12, 0, 4.5, .78, 1.9, paint], [-.25, .9, 0, 2.3, .52, 1.6, [.02, .018, .017]],
+  [2.27, .36, .56, .08, .5, .76, WH], [2.27, .36, -.56, .08, .5, .76, WH], [-2.27, .38, .56, .08, .5, .76, RD], [-2.27, .38, -.56, .08, .5, .76, RD]]);
+const flyGeo = model([[0, 0, 0, 7.4, 1, 2.6, paint], [-.6, 1, 0, 3.8, .7, 1.9, [.05, .03, .015]], [-2.4, .3, 0, 2, .25, 5, paint],
+  [3.72, .3, 0, .1, .42, 2.1, WH], [-3.72, .3, 0, .1, .4, 2.2, RD], [0, -.1, 1, 5, .1, .28, [.5, 1.2, 4]], [0, -.1, -1, 5, .1, .28, [.5, 1.2, 4]], [-2.4, .33, 2.52, .7, .2, .06, [5, 2, .5]], [-2.4, .33, -2.52, .7, .2, .06, [5, 2, .5]]]);
+const count = l => l.reduce((s, a) => s + a.ph.length, 0);
+const dyn = (list, g) => { const m = new T.InstancedMesh(g, MAT.glow, count(list)); m.instanceMatrix.setUsage(T.DynamicDrawUsage); m.frustumCulled = false; root.add(m); const a = m.instanceMatrix.array; for (let i = 0; i < m.count; i++) a[i * 16 + 5] = a[i * 16 + 15] = 1; return m; };
+const carMesh = dyn(lanes, carGeo), flyMesh = dyn(fly, flyGeo);
+{ // avenue and highway traffic burns brighter than the side streets
+  const c = new T.Color(); let i = 0;
+  for (const l of lanes) { c.setRGB(l.gain, l.gain, l.gain); for (let k = 0; k < l.ph.length; k++) carMesh.setColorAt(i++, c); }
+}
+// light thrown on the wet road: white ahead, red behind. Shares the cars' matrices.
+{
+  const Y = .1, F = [1.25, .88, .5], K = [1.35, .08, .025];
+  quad('p', [1, Y, 2], [17, Y, 2], [17, Y, -2], [1, Y, -2], NOUV, F); quad('p', [-9, Y, 1.8], [-1, Y, 1.8], [-1, Y, -1.8], [-9, Y, -1.8], NOUV, K);
+  const m = new T.InstancedMesh(geo(B.p), new T.MeshBasicMaterial({ map: softTex, vertexColors: true, blending: T.AdditiveBlending, transparent: true, depthWrite: false, fog: false }), carMesh.count);
+  delete B.p; m.instanceMatrix = carMesh.instanceMatrix; m.instanceColor = carMesh.instanceColor; m.frustumCulled = false; airGroup.add(m);
+}
+function drive(list, mesh, t) {
+  const a = mesh.instanceMatrix.array; let o = 0;
+  for (const l of list) {
+    const { d, n, len, ph } = l, s = t * l.speed;
+    for (let i = 0; i < ph.length; i++, o += 16) {
+      const f = ((ph[i] + s) % len) / len * n, i0 = min(n - 1, f | 0), k = f - i0, p = i0 * 5, q = (i0 + 1 === n ? 0 : i0 + 1) * 5;
+      const hx = d[p + 3] + (d[q + 3] - d[p + 3]) * k, hz = d[p + 4] + (d[q + 4] - d[p + 4]) * k;
+      a[o] = hx; a[o + 2] = hz; a[o + 8] = -hz; a[o + 10] = hx;
+      a[o + 12] = d[p] + (d[q] - d[p]) * k; a[o + 13] = d[p + 1]; a[o + 14] = d[p + 2] + (d[q + 2] - d[p + 2]) * k;
+    }
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+}
+
+/* ───────────────────────── picture: mirror, glow, film curve ─────────────────────────
+   Only MeshBasicMaterial and blend modes are used here; there is no custom shader code. */
+const HDR = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float') ? T.HalfFloatType : T.UnsignedByteType;
+const rt = (samples = 0, depth = false) => new T.WebGLRenderTarget(4, 4, { type: HDR, samples, depthBuffer: depth, generateMipmaps: false });
+const rtMirror = rt(0, true), rtSmear = rt(), rtScene = rt(4, true), rtOut = rt(), LV = 6, down = [], side = [];
+for (let i = 0; i < LV; i++) { down.push(rt()); side.push(rt()); }
+const flatCam = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1), flatScene = new T.Scene(), flatMesh = new T.Mesh(); flatMesh.frustumCulled = false; flatScene.add(flatMesh);
+// several full-screen copies in one mesh, each shifted and weighted: a blur without a shader
+function taps(list) {
+  const g = new T.BufferGeometry(), p = [], u = [], c = [], ix = []; let sum = 0; for (const t of list) sum += t[2];
+  list.forEach(([dx, dy, w], i) => { p.push(-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0); u.push(dx, dy, 1 + dx, dy, 1 + dx, 1 + dy, dx, 1 + dy); for (let k = 0; k < 4; k++) c.push(w / sum, w / sum, w / sum); const s = i * 4; ix.push(s, s + 1, s + 2, s, s + 2, s + 3); });
+  g.setAttribute('position', new T.Float32BufferAttribute(p, 3)); g.setAttribute('uv', new T.Float32BufferAttribute(u, 2)); g.setAttribute('color', new T.Float32BufferAttribute(c, 3)); g.setIndex(ix); return g;
+}
+const one = taps([[0, 0, 1]]);
+const pm = o => new T.MeshBasicMaterial({ depthTest: false, depthWrite: false, fog: false, toneMapped: false, ...o });
+const constant = (v, eq) => pm({ color: new T.Color(v, v, v), blending: T.CustomBlending, blendEquation: eq, blendSrc: T.OneFactor, blendDst: T.OneFactor });
+// Plain colour sum that ignores alpha. T.AdditiveBlending would multiply by the texture's alpha and also pile alpha up
+// with every copy (1, 9, 729 ...), which overflows the half-float targets to infinity and NaN after a few blur passes.
+const SUM = { blending: T.CustomBlending, blendEquation: T.AddEquation, blendSrc: T.OneFactor, blendDst: T.OneFactor, blendSrcAlpha: T.ZeroFactor, blendDstAlpha: T.OneFactor };
+const mCopy = pm({ blending: T.NoBlending }), mTap = pm({ vertexColors: true, ...SUM }), mAdd = pm(SUM);
+const mCap = constant(20, T.MinEquation), mCut = constant(1.3, T.ReverseSubtractEquation), mZero = constant(0, T.MaxEquation);
+const mFilm = pm({ toneMapped: true, dithering: true, blending: T.NoBlending });
+const mVig = pm({ blending: T.MultiplyBlending, map: tex(mk(256, 256, g => { const q = g.createRadialGradient(128, 128, 70, 128, 128, 182); q.addColorStop(0, '#fff'); q.addColorStop(1, '#8a8a8a'); g.fillStyle = q; g.fillRect(0, 0, 256, 256); }), true, false) });
+const draw = (mat, map, g = one) => { if (map) mat.map = map; flatMesh.material = mat; flatMesh.geometry = g; renderer.render(flatScene, flatCam); };
+const to = t => { renderer.setRenderTarget(t); renderer.clear(); };
+// clamp the current target to 0..20. The max with 0 goes first: max(NaN, 0) is 0, while min(NaN, 20) would give 20.
+const guard = () => { draw(mZero); draw(mCap); };
+
+// the mirror image is drawn behind everything and shows through the wet ground
+const back = new T.Mesh(new T.PlaneGeometry(1, 1), pm({ map: rtSmear.texture, color: new T.Color(.95, .9, .86) })); back.renderOrder = -100; back.frustumCulled = false; back.position.z = -20; camera.add(back);
+
+let smearG, blurH = [], blurV = [], ratio = min(window.devicePixelRatio || 1, 1.5);
+function resize() {
+  const w = max(1, window.innerWidth), h = max(1, window.innerHeight);
+  renderer.setPixelRatio(ratio); renderer.setSize(w, h, false);
+  const W = canvas.width, H = canvas.height; camera.aspect = w / h; camera.updateProjectionMatrix();
+  const bh = 40 * Math.tan(camera.fov * PI / 360); back.scale.set(bh * camera.aspect, bh, 1);
+  rtScene.setSize(W, H); rtOut.setSize(W, H); rtMirror.setSize(max(1, W >> 1), max(1, H >> 1)); rtSmear.setSize(max(1, W >> 1), max(1, H >> 1));
+  [smearG, ...blurH, ...blurV].forEach(g => g && g.dispose()); blurH = []; blurV = [];
+  const s = []; for (let i = -7; i <= 7; i++) s.push([(i & 1 ? 1 : -1) * .7 / (W >> 1), i * .0034, Math.exp(-i * i / 16)]); smearG = taps(s); // rain-wet streaks are taller than wide
+  for (let i = 0; i < LV; i++) {
+    const a = max(1, W >> (i + 1)), b = max(1, H >> (i + 1)); down[i].setSize(a, b); side[i].setSize(a, b);
+    const hx = [], vx = []; for (let k = -4; k <= 4; k++) { const e = Math.exp(-k * k / 6); hx.push([k / a, 0, e]); vx.push([0, k / b, e]); } blurH.push(taps(hx)); blurV.push(taps(vx));
+  }
+}
+function frame() {
+  // 1. the city upside down, seen by the same camera
+  groundGroup.visible = airGroup.visible = roofGroup.visible = back.visible = false; root.scale.y = -1;
+  to(rtMirror); renderer.render(scene, camera); guard();
+  root.scale.y = 1; groundGroup.visible = airGroup.visible = roofGroup.visible = back.visible = true;
+  to(rtSmear); draw(mTap, rtMirror.texture, smearG);
+  // 2. the real view
+  to(rtScene); renderer.render(scene, camera);
+  // 3. keep only what is brighter than white, then blur it in growing sizes
+  to(down[0]); draw(mCopy, rtScene.texture); guard(); draw(mCut); draw(mZero);
+  for (let i = 1; i < LV; i++) { to(side[i]); draw(mTap, down[i - 1].texture, blurH[i]); to(down[i]); draw(mTap, side[i].texture, blurV[i]); }
+  to(rtOut); draw(mCopy, rtScene.texture); guard();
+  for (let i = 1; i < LV; i++) { mAdd.color.setScalar([0, .26, .26, .25, .22, .14][i]); draw(mAdd, down[i].texture); }
+  // 4. film curve to the screen
+  to(null); draw(mFilm, rtOut.texture); draw(mVig);
+}
+
+/* ───────────────────────── camera ───────────────────────── */
+const view = { az: -.05, el: -.037, d: 680, az2: -.05, el2: -.037, d2: 680 }, target = new T.Vector3(0, 155, 0); // at 130 m, among the towers
+let auto = true; const ptr = new Map(); let pinch = 0;
+const limit = () => { view.d2 = min(1300, max(610, view.d2)); view.el2 = min(1.25, max(Math.asin((82 - target.y) / view.d2), view.el2)); };
+canvas.addEventListener('pointerdown', e => { ptr.set(e.pointerId, [e.clientX, e.clientY]); canvas.setPointerCapture(e.pointerId); canvas.classList.add('drag'); pinch = 0; });
+canvas.addEventListener('pointermove', e => {
+  const p = ptr.get(e.pointerId); if (!p) return; const dx = e.clientX - p[0], dy = e.clientY - p[1]; p[0] = e.clientX; p[1] = e.clientY;
+  if (dx || dy) auto = false;
+  if (ptr.size === 1) { view.az2 -= dx * .0052; view.el2 += dy * .0038; }
+  else if (ptr.size === 2) { const [a, b] = [...ptr.values()], l = hypot(a[0] - b[0], a[1] - b[1]); if (pinch) view.d2 *= pinch / l; pinch = l; }
+  limit();
+});
+const lift = e => { ptr.delete(e.pointerId); pinch = 0; if (!ptr.size) canvas.classList.remove('drag'); };
+canvas.addEventListener('pointerup', lift); canvas.addEventListener('pointercancel', lift);
+canvas.addEventListener('wheel', e => { e.preventDefault(); view.d2 *= Math.exp(max(-120, min(120, e.deltaY)) * .0009); limit(); }, { passive: false });
+
+/* ───────────────────────── run ───────────────────────── */
+const X = new T.Vector3(), Yv = new T.Vector3(), Z = new T.Vector3(), eye = new T.Vector3();
+let prev = 0, time = 40, slow = 0, seen = 0;
+function tick(now) {
+  const raw = prev ? (now - prev) / 1000 : .016, dt = min(.05, raw); prev = now; time += dt;
+  if (auto) view.az2 += dt * .032;
+  const k = 1 - Math.exp(-dt * 7); view.az += (view.az2 - view.az) * k; view.el += (view.el2 - view.el) * k; view.d += (view.d2 - view.d) * k;
+  camera.position.set(target.x + view.d * cos(view.el) * sin(view.az), target.y + view.d * sin(view.el), target.z + view.d * cos(view.el) * cos(view.az)); camera.lookAt(target);
+  drive(lanes, carMesh, time); drive(fly, flyMesh, time);
+  banks.rotation.y = view.az;
+  for (const [t, a, b] of sheets) { t.offset.x += a * dt; t.offset.y += b * dt; }
+  blink.forEach((q, i) => { const v = .12 + .88 * Math.pow(.5 + .5 * sin(time * 2.6 + i * 2.4), 3); q.b.material.color.setRGB(6 * v, .3 * v, .12 * v); q.p.material.color.setRGB(1.1 * v, .05 * v, .02 * v); });
+  for (const b of beams) {
+    const lean = .13 + .07 * sin(time * .11 + b.k), sway = .10 * sin(time * .083 + b.k * 2);
+    Yv.set(b.ox * lean - b.oz * sway, 1, b.oz * lean + b.ox * sway).normalize(); eye.copy(camera.position).sub(b.o); X.crossVectors(Yv, eye).normalize(); Z.crossVectors(X, Yv);
+    b.m.matrix.makeBasis(X, Yv, Z).setPosition(b.o); b.m.matrixWorldNeedsUpdate = true;
+  }
+  frame();
+  // slower machine: lower the resolution a step instead of dropping frames
+  if (time > 42 && raw < .25) { slow += raw; if (++seen === 45) { if (slow / seen > .0225 && ratio > .7) { ratio = max(.7, ratio * .84); resize(); } slow = seen = 0; } }
+  requestAnimationFrame(tick);
+}
+window.addEventListener('resize', resize);
+resize(); requestAnimationFrame(tick);
+</script>
+</body>
+</html>

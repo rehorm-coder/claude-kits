@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Black hole</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  canvas:active{cursor:grabbing}
+  p{position:fixed;inset:0;margin:auto;height:3em;text-align:center;color:#c98;font:16px/1.5 system-ui,sans-serif}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="A black hole with a glowing disc. Drag to orbit."></canvas>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+precision highp int;
+
+// Units: Schwarzschild radius = 1. Photon sphere 1.5, shadow edge (impact parameter) 2.598.
+uniform vec2  uRes;
+uniform float uTime;
+uniform float uPix;    // tangent of view angle covered by one pixel
+uniform vec3  uCam;    // yaw, elevation, distance
+out vec4 outColor;
+
+const float TAU  = 6.2831853;
+const float RIN  = 2.95;
+const float ROUT = 9.6;
+const float ROLL = 0.2618;   // 15 degrees
+const float BCRIT = 2.598;
+
+float hash(int a, int b){
+  uint n = uint(a) * 1597334677u ^ uint(b) * 3812015801u;
+  n = (n ^ (n >> 15)) * 2246822519u;
+  n = (n ^ (n >> 13)) * 3266489917u;
+  n ^= n >> 16;
+  return float(n >> 8) / 16777216.0;
+}
+
+// ---- gas -------------------------------------------------------------------
+// Noise is laid out in rings. Every ring turns at its own Kepler speed, so the
+// inside overtakes the outside forever without the pattern winding up, and the
+// angular cells wrap around, so there is no seam.
+float ring(float turn, int i, float K, float cells, int seed){
+  float w = 0.42 * exp(-1.5 * float(i) / K);
+  int id = i * 31 + seed;
+  float a = fract(turn - w * uTime / TAU + hash(id, 7919)) * cells;
+  float j = min(floor(a), cells - 1.0), f = a - j;
+  f = f * f * (3.0 - 2.0 * f);
+  int k = int(j), k1 = k + 1 == int(cells) ? 0 : k + 1;
+  return mix(hash(id, k), hash(id, k1), f);
+}
+float gas(float turn, float u, float K, float cells, int seed){
+  float y = u * K, i = floor(y), f = y - i;
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(ring(turn, int(i), K, cells, seed), ring(turn, int(i) + 1, K, cells, seed), f) - 0.5;
+}
+
+// hit: x,z on the disc, path length, order of the image. d: ray direction there.
+vec4 disc(vec4 hit, vec3 d){
+  vec2 p = hit.xy;
+  float r = length(p);
+  if (r < RIN * 0.97 || r > ROUT) return vec4(0);
+  vec2 e = p / r;
+  float mu = abs(d.y) + 0.015;
+  float turn = atan(p.y, p.x) / TAU;
+  float u = log(r / RIN);
+
+  // radial size of one pixel on the disc: fades out streaks too fine to draw
+  float c = dot(e, normalize(d.xz + 1e-5));
+  float foot = hit.z * uPix * sqrt(1.0 + c * c / (mu * mu)) * (1.0 + 3.0 * hit.w) / r;
+
+  // bend the streaks
+  float w1 = gas(turn, u, 5.0, 5.0, 11);
+  float w2 = gas(turn, u, 19.0, 13.0, 23);
+  float q = u + 0.060 * w1 + 0.014 * w2;
+
+  float s = 0.0;
+  s += 0.80 * gas(turn, q,  12.0,  5.0, 101);
+  s += 1.00 * gas(turn, q,  31.0,  6.0, 211) * (1.0 - smoothstep(0.5, 1.2, foot *  31.0));
+  s += 1.15 * gas(turn, q,  74.0,  7.0, 307) * (1.0 - smoothstep(0.5, 1.2, foot *  74.0));
+  s += 1.05 * gas(turn, q, 160.0,  9.0, 401) * (1.0 - smoothstep(0.5, 1.2, foot * 160.0));
+  s += 0.80 * gas(turn, q, 330.0, 11.0, 503) * (1.0 - smoothstep(0.5, 1.2, foot * 330.0));
+
+  float x = clamp((r - RIN) / (ROUT - RIN), 0.0, 1.0);
+
+  // orbital speed and relativistic beaming
+  float beta = sqrt(0.5 / (r - 1.0));
+  float g = 1.0 / (1.0 + beta * dot(vec2(-e.y, e.x), d.xz));
+  float beam = pow(g, 1.9);
+
+  // colour: white-gold, orange, dark red. Blue-shifted and denser gas runs hotter.
+  float heat = 1.0 - x + 0.22 * (g - 1.0) + 0.10 * s;
+  vec3 col = mix(vec3(0.42, 0.030, 0.004), vec3(1.0, 0.24, 0.035), smoothstep(0.0, 0.50, heat));
+  col = mix(col, vec3(1.0, 0.60, 0.27), smoothstep(0.45, 1.0, heat));
+
+  // kept low enough that streaks survive the tone curve on the bright side
+  float light = 1.7 * pow(RIN / r, 2.0) * beam * exp(2.3 * s);
+
+  // torn edges, thin gaps
+  float edge = smoothstep(RIN * 0.97, RIN * 1.07, r)
+             * (1.0 - smoothstep(0.50, 1.0, x + 0.22 * s))
+             * (1.0 - smoothstep(0.82, 1.0, x));
+  float tau = 0.55 * edge * exp(1.5 * s) / (mu + 0.12);
+  float a = 1.0 - exp(-tau);
+  return vec4(col * light * a, a);
+}
+
+// ---- stars -----------------------------------------------------------------
+// Jx, Jy: how the (bent) sky direction changes per pixel. Stars are measured in
+// pixels, so they stay sharp, and stretch into arcs where the hole magnifies.
+vec3 stars(vec3 d, vec3 Jx, vec3 Jy, float N, float keep, float gain, int seed){
+  vec3 a = abs(d);
+  int ax = a.x > a.y && a.x > a.z ? 0 : (a.y > a.z ? 1 : 2);
+  float m = ax == 0 ? d.x : (ax == 1 ? d.y : d.z);
+  vec2 q = (ax == 0 ? d.yz : (ax == 1 ? d.zx : d.xy)) / abs(m);
+  vec2 cell = floor((q * 0.5 + 0.5) * N);
+  int id = int(cell.x) + int(cell.y) * 512 + (ax * 2 + (m > 0.0 ? 1 : 0)) * 262144;
+  float h = hash(id, seed);
+  if (h > keep) return vec3(0);
+  vec2 o = (cell + 0.15 + 0.7 * vec2(hash(id, seed + 1), hash(id, seed + 2))) / N * 2.0 - 1.0;
+  float sg = sign(m);
+  vec3 s = normalize(ax == 0 ? vec3(sg, o) : (ax == 1 ? vec3(o.y, sg, o.x) : vec3(o, sg)));
+  vec3 e = s - d;
+  float A = dot(Jx, Jx), B = dot(Jx, Jy), C = dot(Jy, Jy);
+  float det = max(A * C - B * B, 1e-20);
+  float ex = dot(e, Jx), ey = dot(e, Jy);
+  vec2 px = vec2(C * ex - B * ey, A * ey - B * ex) / det;
+  float dp = dot(px, px) / 0.32;
+  float da = dot(e, e) / (0.0005 * 0.0005);
+  float k = exp(-0.5 * dp * da / (dp + da + 1e-6));
+  k *= 1.0 - smoothstep(0.10, 0.35, sqrt(max(A, C)) * N * 0.5);   // sky squeezed below a pixel
+  float mag = hash(id, seed + 3);
+  float t = hash(id, seed + 4);
+  vec3 tint = mix(vec3(1.0, 0.72, 0.48), vec3(0.72, 0.84, 1.0), t);
+  return tint * k * gain * (0.12 + 1.6 * pow(mag, 5.0));
+}
+
+// ---- film ------------------------------------------------------------------
+vec3 filmic(vec3 c){   // ACES (Hill fit)
+  c = mat3(0.59719,0.07600,0.02840, 0.35458,0.90834,0.13383, 0.04823,0.01566,0.83777) * c;
+  c = (c * (c + 0.0245786) - 0.000090537) / (c * (0.983729 * c + 0.4329510) + 0.238081);
+  c = mat3(1.60475,-0.10208,-0.00327, -0.53108,1.10813,-0.07276, -0.07367,-0.00605,1.07602) * c;
+  return clamp(c, 0.0, 1.0);
+}
+
+void main(){
+  vec2 s = (gl_FragCoord.xy - 0.5 * uRes) * uPix;
+  float cr = cos(ROLL), sr = sin(ROLL);
+  s = vec2(cr * s.x + sr * s.y, -sr * s.x + cr * s.y);
+
+  float cy = cos(uCam.x), sy = sin(uCam.x), ce = cos(uCam.y), se = sin(uCam.y);
+  vec3 back = vec3(ce * sy, se, ce * cy);
+  vec3 right = vec3(cy, 0.0, -sy);
+  vec3 up = cross(back, right);
+  vec3 p = back * uCam.z;
+  vec3 v = normalize(s.x * right + s.y * up - back);
+
+  vec3 L = cross(p, v);
+  float h2 = dot(L, L);
+  float b = sqrt(h2);                 // impact parameter
+  float side = L.y / max(b, 1e-4);    // +1 where the gas comes toward us
+  float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+
+  vec4 H0 = vec4(0), H1 = vec4(0), H2 = vec4(0);
+  vec3 D0 = vec3(0), D1 = vec3(0), D2 = vec3(0);
+  bvec3 before = bvec3(false);        // hit lies in front of the hole
+  int hits = 0, crossings = 0;
+  float len = 0.0, haze = 0.0;
+  bool sky = false;
+
+  // March the photon: a = -3/2 h^2 p / r^5 is the exact Schwarzschild bending.
+  float r2 = dot(p, p), r = sqrt(r2);
+  vec3 acc = -1.5 * h2 * p / (r2 * r2 * r);
+  for (int i = 0; i < 120; i++){
+    float dt = r * mix(0.065, 0.125, smoothstep(1.8, 6.0, r));
+    vec3 vh = v + 0.5 * dt * acc;
+    vec3 q = p + dt * vh;
+    r2 = dot(q, q); r = sqrt(r2);
+    acc = -1.5 * h2 * q / (r2 * r2 * r);
+    vec3 w = vh + 0.5 * dt * acc;
+
+    if (p.y * q.y < 0.0 && hits < 3){
+      // exact crossing on the curved step (cubic), so steps leave no bands
+      vec3 m0 = v * dt, m1 = w * dt;
+      vec3 c2 = 3.0 * (q - p) - 2.0 * m0 - m1, c3 = 2.0 * (p - q) + m0 + m1;
+      float t = p.y / (p.y - q.y);
+      t -= (p.y + t * (m0.y + t * (c2.y + t * c3.y))) / (m0.y + t * (2.0 * c2.y + 3.0 * t * c3.y));
+      t -= (p.y + t * (m0.y + t * (c2.y + t * c3.y))) / (m0.y + t * (2.0 * c2.y + 3.0 * t * c3.y));
+      t = clamp(t, 0.0, 1.0);
+      vec3 x = p + t * (m0 + t * (c2 + t * c3));
+      float xr = dot(x.xz, x.xz);
+      if (xr > 8.0 && xr < ROUT * ROUT){
+        vec3 dir = normalize(mix(v, w, t));
+        bool pre = dot(x, dir) < 0.0;
+        vec4 hh = vec4(x.xz, len + t * dt, crossings > 0 ? 1.0 : 0.0);
+        if (hits == 0)      { H0 = hh; D0 = dir; before.x = pre; }
+        else if (hits == 1) { H1 = hh; D1 = dir; before.y = pre; }
+        else                { H2 = hh; D2 = dir; before.z = pre; }
+        hits++;
+      }
+      crossings++;
+    }
+
+    // Light scattered in the thin haze around the disc. The falloff in height is
+    // integrated exactly over the step, so the step pattern does not show.
+    vec3 m = 0.5 * (p + q);
+    float mr = length(m), H = 0.10 + 0.07 * mr, dy = q.y - p.y;
+    float mean = exp(-abs(m.y) / H);
+    if (abs(dy) > 0.05 * H)
+      mean = H * (sign(q.y) * (1.0 - exp(-abs(q.y) / H)) - sign(p.y) * (1.0 - exp(-abs(p.y) / H))) / dy;
+    haze += dt * mean * exp(-0.55 * (mr - RIN)) * smoothstep(1.8, 3.6, mr);
+
+    len += dt;
+    p = q; v = w;
+    if (r < 1.02) break;
+    if (r > 55.0 && dot(p, v) > 0.0) { sky = true; break; }
+  }
+
+  // derivatives must be taken outside any branch
+  vec3 d = normalize(v);
+  vec3 Jx = dFdx(d), Jy = dFdy(d);
+
+  vec3 col = vec3(0);
+  float T = 1.0, front = 1.0;
+  for (int k = 0; k < 3; k++){
+    if (k >= hits) break;
+    vec4 c = disc(k == 0 ? H0 : (k == 1 ? H1 : H2), k == 0 ? D0 : (k == 1 ? D1 : D2));
+    col += T * c.rgb;
+    T *= 1.0 - c.a;
+    if (k == 0 ? before.x : (k == 1 ? before.y : before.z)) front *= 1.0 - c.a;
+  }
+
+  // Photon ring: the endless stack of ever thinner disc images piles up at the
+  // critical impact parameter. Summed here in closed form, so it never aliases.
+  float sidelit = exp(0.85 * side);
+  float wpx = uCam.z * uPix;
+  float wr = max(0.020, 0.75 * wpx);
+  float z = (b - BCRIT - 0.015) / wr;
+  vec3 gold = vec3(1.0, 0.66, 0.36);
+  col += front * gold * sidelit * 7.0 * (0.020 / wr) * exp(-z * z);
+
+  // soft glow around ring and disc; the shadow itself stays black
+  float o = b - BCRIT;
+  float open = smoothstep(-0.10, 0.12, o);
+  col += front * vec3(1.0, 0.40, 0.12) * sidelit * open * (0.30 * exp(-3.5 * max(o, 0.0)) + 0.05 * exp(-0.7 * max(o, 0.0)));
+  col += vec3(1.0, 0.30, 0.07) * sidelit * mix(1.0 - T, 1.0, open) * 0.05 * haze;
+
+  if (sky){
+    vec3 st = stars(d, Jx, Jy, 26.0, 0.55, 1.5, 17) + stars(d, Jx, Jy, 70.0, 0.30, 0.45, 91);
+    col += T * smoothstep(0.03, 0.12, o) * st;
+  }
+
+  col = filmic(col * 0.95);
+  col = mix(12.92 * col, 1.055 * pow(max(col, 1e-5), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, col));
+  col += (jit - 0.5) / 255.0 * step(0.002, max(col.r, col.b));   // dither away 8-bit bands, keep black black
+  outColor = vec4(col, 1.0);
+}
+</script>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl2', {alpha:false, antialias:false, depth:false, stencil:false, powerPreference:'high-performance'});
+  const fail = m => { const p = document.createElement('p'); p.textContent = m; document.body.append(p); };
+  if (!gl) return fail('This page needs WebGL 2, which this browser does not offer.');
+
+  let U;
+  function init(){
+    const prog = gl.createProgram();
+    const add = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(prog, s); return s; };
+    add(gl.VERTEX_SHADER, '#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}');
+    const fs = add(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error(gl.getShaderInfoLog(fs), gl.getProgramInfoLog(prog));
+      return fail('The shader could not start on this graphics card.');
+    }
+    gl.useProgram(prog);
+    U = n => gl.getUniformLocation(prog, n);
+    U = {res:U('uRes'), time:U('uTime'), pix:U('uPix'), cam:U('uCam')};
+  }
+  init();
+  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); U = null; });
+  canvas.addEventListener('webglcontextrestored', init);
+
+  // ---- camera: drifts by itself until the first drag, then it is yours
+  const DIST = 24;
+  let yaw = 0.6, el = 0.125, vy = 0, ve = 0, auto = true, drag = null;
+  canvas.addEventListener('pointerdown', e => { if (drag) return; drag = {id:e.pointerId, x:e.clientX, y:e.clientY, t:e.timeStamp}; auto = false; vy = ve = 0; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const k = 3.6 / Math.min(innerWidth, innerHeight), dt = Math.max(e.timeStamp - drag.t, 4) / 1000;
+    const dx = -(e.clientX - drag.x) * k, dy = (e.clientY - drag.y) * k;
+    yaw += dx; el += dy;
+    vy += (dx / dt - vy) * .4; ve += (dy / dt - ve) * .4;
+    drag.x = e.clientX; drag.y = e.clientY; drag.t = e.timeStamp;
+  });
+  const drop = e => { if (drag && e.pointerId === drag.id) { if (e.timeStamp - drag.t > 80) vy = ve = 0; drag = null; } };
+  canvas.addEventListener('pointerup', drop);
+  canvas.addEventListener('pointercancel', drop);
+
+  // ---- resolution follows the graphics card so motion stays smooth
+  let q = 1, first = 0, locked = false, n = 0, sum = 0, last = 0, time = 40, warm = 0;
+  function frame(now){
+    requestAnimationFrame(frame);
+    const ms = now - last; last = now;
+    const dt = Math.min(ms, 50) / 1000;
+    if (!U) return;
+    time += dt;
+    if (auto) yaw += dt * 0.035;
+    else if (!drag) { yaw += vy * dt; el += ve * dt; const f = Math.exp(-3 * dt); vy *= f; ve *= f; }
+    el = Math.max(-1.45, Math.min(1.45, el));
+
+    if (ms < 250 && ++warm > 20) {
+      sum += ms;
+      if (++n === 30) {
+        const avg = sum / n; n = sum = 0;
+        if (!locked && avg > 21) {
+          first = first || avg;
+          if (q > 0.45) q *= Math.max(0.75, Math.sqrt(17 / avg));
+          else if (avg > first * 0.92) { q = 1; locked = true; }   // no gain: the display itself is capped, not the card
+        }
+      }
+    }
+    const cw = innerWidth, ch = innerHeight, dpr = Math.min(devicePixelRatio || 1, 3);
+    const s = Math.min(dpr, Math.sqrt(1.6e6 / (cw * ch))) * q;
+    const w = Math.max(1, Math.round(cw * s)), h = Math.max(1, Math.round(ch * s));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(U.res, w, h);
+    gl.uniform1f(U.time, time);
+    gl.uniform1f(U.pix, Math.max(0.37 / (w / 2), 0.29 / (h / 2)));   // disc spans a portrait frame
+    gl.uniform3f(U.cam, yaw, el, DIST);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
