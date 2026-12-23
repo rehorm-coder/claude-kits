@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Volcanic planet</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;overscroll-behavior:none}
+canvas{display:block;position:fixed;inset:0;width:100%;height:100%;cursor:grab;touch-action:none}
+canvas.drag{cursor:grabbing}
+p{position:fixed;inset:0;margin:auto;height:3em;width:80%;text-align:center;color:#c9a48c;font:16px/1.5 system-ui,sans-serif}
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="A rotating volcanic planet with glowing lava rivers. Drag to spin it."></canvas>
+<p id="err" hidden></p>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+precision highp int;
+
+uniform vec2  uRes;    // drawing buffer size, px
+uniform float uPx;     // drawing buffer px per CSS px
+uniform float uTime;
+uniform mat3  uRot;    // planet -> world
+out vec4 outColor;
+
+const float CAM  = 4.6;                         // camera distance, planet radii
+const float FILL = 0.80;                        // disc diameter / short screen side
+const vec3  SUN  = normalize(vec3(-0.76, 0.54, 0.42));   // ~2/3 of the disc is lit
+const vec3  SUNC = vec3(1.0, 0.87, 0.72);
+
+// ---------------------------------------------------------------- noise
+vec3 hash3(vec3 p){
+  p = fract(p * vec3(.1031, .1030, .0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx) * 2. - 1.;
+}
+float hash1(vec2 p){
+  vec3 q = fract(vec3(p.xyx) * .1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+// 3D simplex noise with its exact gradient: xyz = gradient, w = value.
+// The gradient gives bump normals and distance-to-crack for free, so the
+// height field is evaluated once per pixel instead of four times.
+vec4 sn(vec3 x){
+  vec3 i  = floor(x + dot(x, vec3(1./3.)));
+  vec3 a  = x - i + dot(i, vec3(1./6.));
+  vec3 g  = step(a.yzx, a.xyz), l = 1. - g;
+  vec3 i1 = min(g, l.zxy), i2 = max(g, l.zxy);
+  vec3 b  = a - i1 + 1./6., c = a - i2 + 1./3., d = a - .5;
+  vec3 ga = hash3(i), gb = hash3(i + i1), gc = hash3(i + i2), gd = hash3(i + 1.);
+  vec4 m  = max(.5 - vec4(dot(a,a), dot(b,b), dot(c,c), dot(d,d)), 0.);
+  vec4 m2 = m*m, m4 = m2*m2;
+  vec4 v  = vec4(dot(ga,a), dot(gb,b), dot(gc,c), dot(gd,d));
+  vec4 k  = -8. * m2 * m * v;
+  return 105. * vec4(k.x*a + k.y*b + k.z*c + k.w*d
+                   + m4.x*ga + m4.y*gb + m4.z*gc + m4.w*gd, dot(m4, v));
+}
+
+// ---------------------------------------------------------------- helpers
+// How much of a feature of frequency f survives at pixel footprint fp.
+float lod(float f, float fp){ return 1. - smoothstep(.18, .55, f*fp); }
+
+// Distance to the zero line of a noise field (n = noise at frequency f).
+float lineDist(vec4 n, float f){
+  return abs(n.w) / (f * sqrt(dot(n.xyz, n.xyz) + .25));
+}
+vec3 lineDir(vec4 n){ return sign(n.w) * n.xyz / sqrt(dot(n.xyz, n.xyz) + .25); }
+
+// Heat 0..1 -> emitted light: dark red, red, orange, yellow-orange.
+vec3 lava(float t){
+  t = clamp(t, 0., 1.);
+  return vec3(3.4*t*t*sqrt(t), .37*t*t*t, .035*t*t*t*t);
+}
+float cloudShape(float n, float cover){ return smoothstep(.02, .85, n + cover); }
+
+// ---------------------------------------------------------------- planet
+// Noise budget: 6 warp + 4 continents + 5 ridges + 4 rivers/activity + 5 cracks
+//             + 2 lava skin + 2 grit + 8 clouds and their shadow = 36 calls.
+vec3 planet(vec3 N, vec3 L, vec3 V, float fp){
+  // --- bend space twice, keeping the Jacobians so the normals stay exact
+  vec4 a0 = sn(N*1.25 + vec3( 3.1, 17.4,  8.2));
+  vec4 a1 = sn(N*1.25 + vec3(41.7,  2.9, 23.5));
+  vec4 a2 = sn(N*1.25 + vec3(11.3, 31.8, 47.1));
+  const float A = .20;
+  vec3 q = N + A*vec3(a0.w, a1.w, a2.w);
+  vec4 b0 = sn(q*4.3 + vec3(19.2,  7.7, 33.4));
+  vec4 b1 = sn(q*4.3 + vec3( 5.6, 28.3, 14.9));
+  vec4 b2 = sn(q*4.3 + vec3(37.5, 12.1,  2.6));
+  const float B = .040;
+  vec3 p = q + B*vec3(b0.w, b1.w, b2.w);
+
+  float H = 0.; vec3 G = vec3(0.);              // height and its gradient
+
+  // --- scale 1: continents
+  float C = 0.; vec3 Cg = vec3(0.);
+  float f = 1.15, amp = .62;
+  for(int i = 0; i < 4; i++){
+    vec4 n = sn(p*f + float(i)*vec3(13.7, 5.3, 9.1) + 60.);
+    C += amp*n.w; Cg += amp*f*n.xyz;
+    f *= 2.13; amp *= .47;
+  }
+  H += .050*C; G += .050*Cg;
+
+  // --- scale 2: mountain ridges, only on high ground
+  float hi = smoothstep(-.12, .42, C);
+  float R = 0., keep = 1.; vec3 Rg = vec3(0.);
+  f = 3.4; amp = .5;
+  for(int i = 0; i < 5; i++){
+    float w = lod(f, fp);
+    if(w > 0.){
+      vec4 n = sn(p*f + float(i)*vec3(7.9, 21.1, 3.7) + 90.);
+      float s = sqrt(n.w*n.w + .0025), r = max(1. - 1.25*s, 0.);
+      R  += w*amp*keep*r*r;
+      Rg -= w*amp*keep*2.5*r*(n.w/s)*f*n.xyz;
+      keep = clamp(r*r*1.5, 0., 1.);
+    }
+    f *= 2.17; amp *= .47;
+  }
+  float mtn = mix(.16, 1., hi);
+  H += .060*mtn*R; G += .060*mtn*Rg;
+
+  // --- where the crust is active
+  float act = sn(p*1.7 + 130.).w;
+  float low = 1. - smoothstep(-.15, .50, C);
+  float hot = smoothstep(-.35, .55, act + .55*low - .42);
+
+  // --- the big rivers, widest in the lowlands
+  vec4  r1 = sn(p*1.30 + vec3(150., 7., 31.));
+  vec4  r2 = sn(p*2.35 + vec3(12., 170., 55.));
+  float rag = sn(p*9. + 210.).w;
+  float w1 = (.002 + .050*low*(.35 + .65*hot)) * (1. + .55*rag);
+  float w2 = (.002 + .022*low*hot)             * (1. + .55*rag);
+  float d1 = lineDist(r1, 1.30), d2 = lineDist(r2, 2.35);
+  // carved valleys, never narrower than a pixel or they would sparkle
+  float v1 = max(w1, fp), v2 = max(w2, fp);
+  float e1 = exp(-d1*d1/(v1*v1*3.2))*smoothstep(.002, .010, w1);
+  float e2 = exp(-d2*d2/(v2*v2*3.2))*smoothstep(.002, .008, w2);
+  G += .55*(d1/v1)*e1*lineDir(r1) + .40*(d2/v2)*e2*lineDir(r2);
+  H -= .02*max(e1, e2);
+  // rivers cool and break up where they climb into the highlands
+  float river = max((1. - smoothstep(.15, 1., d1/max(w1, fp))) * smoothstep(.002, .012, w1),
+                   (1. - smoothstep(.15, 1., d2/max(w2, fp))) * smoothstep(.002, .008, w2) * min(1., w2/fp) * .92);
+
+  // --- scale 3: fine cracks, crossing networks so they branch
+  float crack = 0., haloC = 0.;
+  f = 5.2;
+  for(int i = 0; i < 5; i++){
+    float w = lod(f, fp*.8);
+    if(w > 0.){
+      vec4  n  = sn(p*f + float(i)*vec3(17.3, 9.9, 27.1) + 240.);
+      float d  = lineDist(n, f);
+      // true half width; it pinches and swells so it never reads as a drawn line
+      float cw = .028/f * (.35 + 1.3*hot) * (1. + .55*(i < 2 ? rag : b0.w));
+      float dw = max(cw, fp*.75);                // never thinner than a pixel
+      float open = smoothstep(.12, .75, hot + .35*rag - .035*float(i));
+      float e  = 1. - smoothstep(0., 1., d/dw);
+      crack = max(crack, w*open*e*min(1., cw/dw)*(1. - .09*float(i)));
+      haloC += w*open*exp(-d*f*7.)/(1. + float(i));
+      float gw = cw*2.2 + fp;
+      G += w*.34*(d/gw)*exp(-d*d/(gw*gw))*lineDir(n) * min(1., cw*3./gw);
+    }
+    f *= 1.62;
+  }
+
+  // --- grit: the last bit of texture before the pixel limit
+  float grit = 0.;
+  f = 46.;
+  for(int i = 0; i < 2; i++){
+    float w = lod(f, fp);
+    if(w > 0.){
+      vec4 n = sn(p*f + 300.);
+      grit += w*n.w*.5; G += w*.08*n.xyz;
+    }
+    f *= 2.2;
+  }
+
+  // --- bring the gradient back through both warps, then bend the normal
+  G += B*4.3 *(G.x*b0.xyz + G.y*b1.xyz + G.z*b2.xyz);
+  G += A*1.25*(G.x*a0.xyz + G.y*a1.xyz + G.z*a2.xyz);
+  G -= N*dot(N, G);
+  vec3 n = normalize(N - 1.15*G);
+
+  // --- sunlight on basalt. Dusty rock looks flatter than Lambert, so mix in
+  //     Lommel-Seeliger; the geometric term keeps bumps from lighting at night.
+  float mu0 = dot(N, L), mu = max(dot(N, V), .02);
+  float day = smoothstep(-.10, .30, mu0);
+  float nl  = max(dot(n, L), 0.);
+  float ls  = nl / (nl + max(dot(n, V), .05) + .12);
+  float lit = mix(nl, ls, .45) * day;
+  float ao  = clamp(.72 + 5.*H, .35, 1.15);
+  vec3 rock = mix(vec3(.050, .047, .046), vec3(.125, .112, .102), smoothstep(-.35, .75, C + .5*R - .2));
+  rock = mix(rock, vec3(.115, .078, .058), .45*smoothstep(.1, .7, act)*hi);  // oxidised ash fall
+  rock *= 1. + .45*grit + .25*rag;
+  rock *= mix(1., .45, max(e1, e2));             // fresh, blacker flows by the rivers
+
+  // --- clouds, drifting slowly over the ground
+  float ca = uTime*.006, cc = cos(ca), cs = sin(ca);
+  mat3  cr = mat3(cc,0.,-cs, 0.,1.,0., cs,0.,cc);
+  vec3  S  = vec3(1., 2.3, 1.);
+  vec3  cp = cr*N, sh = cr*normalize(N + .022*(L - N*mu0));
+  vec4  cv = sn(cp*1.6 + 400.);
+  vec3  bend = .22*cv.xyz*vec3(1., .35, 1.);
+  float cover = -.22 + .55*cv.w;
+  vec3  c0 = cp*S*2.1 + bend, s0 = sh*S*2.1 + bend;
+  float cn = .60*sn(c0 + 420.).w + .30*sn(c0*2.3 + 440.).w
+           + .17*sn(c0*5.1 + 460.).w + .09*sn(c0*11.3 + 480.).w;
+  float sd = .60*sn(s0 + 420.).w + .30*sn(s0*2.3 + 440.).w + .17*sn(s0*5.1 + 460.).w;
+  float cloud  = cloudShape(cn, cover);
+  float shadow = 1. - .55*cloudShape(sd, cover);
+
+  // sunlight reddens where it crosses more air, near the day/night line
+  vec3 sunc = SUNC*mix(vec3(1., .58, .34), vec3(1.), smoothstep(0., .40, mu0));
+  vec3 col = rock * sunc * lit * ao * shadow * 2.5;
+
+  // --- lava: hottest in the deepest part, with a broken dark skin on top
+  float skin = 0.;
+  if(river > 0.) skin = .6*sn(p*24. + 340.).w*lod(24., fp) + .4*sn(p*57. + 360.).w*lod(57., fp);
+  float heat = river*(.96 - .78*smoothstep(-.05, .65, skin));
+  heat = max(heat, crack*(.45 + .5*hot));
+  col = mix(col, vec3(0.), smoothstep(.05, .35, max(river, crack))*.9) + lava(heat);
+
+  // --- soft glow the lava throws on the rock and air around it
+  float halo = .55*exp(-d1/(w1*1.6 + .008))*smoothstep(.006, .03, w1)
+             + .35*exp(-d2/(w2*1.6 + .006))*smoothstep(.003, .02, w2);
+  vec3 glow = vec3(1., .13, .012)*(halo*.62 + haloC*.055*hot);
+  col += glow;
+
+  // --- ash over everything; it catches sun by day and lava light by night
+  float ca2 = cloud*.62*smoothstep(0., .25, mu + .1);
+  vec3 ash = vec3(.150, .128, .110)*sunc*1.55*max(mu0*.85 + .12, 0.)*day + glow*.45;
+  return mix(col, ash, ca2);
+}
+
+// ---------------------------------------------------------------- stars
+vec3 stars(vec2 px){
+  vec3 s = vec3(0.);
+  for(int i = 0; i < 2; i++){
+    float cell = (i == 0 ? 26. : 61.) * uPx;
+    vec2 id = floor(px/cell) + float(i)*71.;
+    float h = hash1(id + 3.7);
+    if(h < .34){
+      vec2 c = (.1 + .8*vec2(hash1(id + 19.1), hash1(id + 47.9)))*cell;
+      vec2 d = px - floor(px/cell)*cell - c;
+      float m = hash1(id + 83.3);
+      float r = .55*max(1., uPx*.62);
+      float b = (i == 0 ? .10 + .5*m*m*m : .25 + 1.6*m*m*m*m);
+      s += b*exp(-dot(d,d)/(r*r))*mix(vec3(1.,.84,.70), vec3(.78,.87,1.), hash1(id + 5.5));
+    }
+  }
+  return s;
+}
+
+// ACES-style filmic curve, per channel: the version that mixes channels turns
+// bright orange lava into pale yellow.
+vec3 filmic(vec3 c){
+  return clamp(c*(2.51*c + .03)/(c*(2.43*c + .59) + .14), 0., 1.);
+}
+
+void main(){
+  float half_ = .5*min(uRes.x, uRes.y);
+  float k  = 1./(sqrt(CAM*CAM - 1.)*FILL);
+  vec2  uv = (gl_FragCoord.xy - .5*uRes)/half_;
+  vec3  ro = vec3(0., 0., CAM), rd = normalize(vec3(uv*k, -1.));
+  float tc = -dot(ro, rd);
+  vec3  cl = ro + rd*tc;                         // closest approach to the centre
+  float b  = length(cl);
+  float px = k/half_*CAM;                        // one pixel at the planet
+  float cov = clamp(.5 + (1. - b)/px, 0., 1.);   // anti-aliased limb
+
+  vec3 col = vec3(0.);
+  if(cov < 1.) col = stars(gl_FragCoord.xy)*(1. - cov);
+
+  vec3 Nw = b < 1. ? normalize(cl - rd*sqrt(1. - b*b)) : cl/b;
+  float mu = b < 1. ? max(dot(Nw, -rd), 0.) : 0.;
+  if(cov > 0.){
+    vec3 N = Nw*uRot, L = SUN*uRot, V = -rd*uRot;
+    col += planet(N, L, V, px/max(mu, .06))*cov;
+  }
+
+  // --- air: brightest where the view grazes it, only where the sun reaches
+  if(b < 1.25){
+    float s   = dot(Nw, SUN);
+    float sun = smoothstep(-.12, .75, s);
+    float alt = max(b - 1., 0.);
+    float in_ = 1./(1. + 9.*mu); in_ *= in_;
+    float air = b < 1. ? in_ : .85*exp(-alt/.0105) + .15*exp(-alt/.035);
+    vec3  tint = mix(vec3(1., .12, .015), vec3(1., .30, .07), smoothstep(0., .8, s));
+    col += tint*air*sun*1.1;
+  }
+
+  col = filmic(col*1.12);
+  col = mix(12.92*col, 1.055*pow(max(col, 1e-5), vec3(1./2.4)) - .055, step(.0031308, col));
+  // triangular dither removes banding; it fades out so empty space stays 0,0,0
+  float dn = hash1(gl_FragCoord.xy + 11.) + hash1(gl_FragCoord.xy + 57.) - 1.;
+  col += dn/255.*smoothstep(0., 2./255., col);
+  outColor = vec4(col, 1.);
+}
+</script>
+
+<script>
+'use strict';
+const canvas = document.getElementById('c'), err = document.getElementById('err');
+const fail = m => { err.textContent = m; err.hidden = false; };
+const gl = canvas.getContext('webgl2', {alpha:false, antialias:false, depth:false, powerPreference:'high-performance'});
+let U = null;
+
+function build(){
+  const VS = `#version 300 es
+void main(){ gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1)*2. - 1., 0., 1.); }`;
+  const prog = gl.createProgram();
+  const parts = [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, document.getElementById('fs').textContent]].map(([type, src]) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(prog, s);
+    return s;
+  });
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    if (gl.isContextLost()) return;
+    console.error(parts.map(s => gl.getShaderInfoLog(s)).join('\n'), gl.getProgramInfoLog(prog));
+    return fail('The planet shader could not start on this graphics card.');
+  }
+  gl.useProgram(prog);
+  U = {};
+  for (const n of ['uRes', 'uPx', 'uTime', 'uRot']) U[n] = gl.getUniformLocation(prog, n);
+}
+
+// ---- motion: spin about the tilted axis, tip towards or away from you
+const TILT = -20*Math.PI/180, AUTO = 2*Math.PI/40, CAM = 4.6, FILL = .8;
+let spin = .6, pitch = 0, vSpin = AUTO, vPitch = 0, drag = null;
+
+function rotation(){            // Rz(TILT) * Rx(pitch) * Ry(spin), column-major
+  const cz = Math.cos(TILT), sz = Math.sin(TILT), cx = Math.cos(pitch), sx = Math.sin(pitch),
+        cy = Math.cos(spin), sy = Math.sin(spin);
+  return [cz*cy - sz*sx*sy, sz*cy + cz*sx*sy, -cx*sy,
+          -sz*cx, cz*cx, sx,
+          cz*sy + sz*sx*cy, sz*sy - cz*sx*cy, cx*cy];
+}
+const clampPitch = v => Math.max(-1.35, Math.min(1.35, v));
+
+canvas.addEventListener('pointerdown', e => {
+  if (drag || e.button) return;
+  canvas.setPointerCapture(e.pointerId);
+  canvas.classList.add('drag');
+  drag = {id:e.pointerId, x:e.clientX, y:e.clientY, t:e.timeStamp};
+  vSpin = vPitch = 0;
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const dx = e.clientX - drag.x, dy = drag.y - e.clientY, dt = Math.max((e.timeStamp - drag.t)/1000, .004);
+  // radians per CSS px that keep the ground under the cursor
+  const g = (CAM - 1)/(Math.sqrt(CAM*CAM - 1)*FILL)/(.5*Math.min(innerWidth, innerHeight));
+  const ds =  (dx*Math.cos(TILT) + dy*Math.sin(TILT))*g;
+  const dp = -(dy*Math.cos(TILT) - dx*Math.sin(TILT))*g;
+  spin += ds; pitch = clampPitch(pitch + dp);
+  const k = Math.min(1, dt*25);
+  vSpin += (ds/dt - vSpin)*k; vPitch += (dp/dt - vPitch)*k;
+  drag.x = e.clientX; drag.y = e.clientY; drag.t = e.timeStamp;
+});
+const release = e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (e.timeStamp - drag.t > 80) vSpin = vPitch = 0;     // held still, so no throw
+  vSpin = Math.max(-8, Math.min(8, vSpin)); vPitch = Math.max(-8, Math.min(8, vPitch));
+  drag = null; canvas.classList.remove('drag');
+};
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+
+// ---- resolution: start sharp, step down only if this machine cannot keep up
+let scale = 1, firstAvg = 0, locked = false, slow = 0, count = 0, last = 0, time = 0;
+function resize(){
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const cap = Math.min(1, Math.sqrt(2.6e6/(innerWidth*innerHeight*dpr*dpr)));   // sane limit for 4K
+  const px = dpr*cap*scale;
+  const w = Math.max(1, Math.round(innerWidth*px)), h = Math.max(1, Math.round(innerHeight*px));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  return w/innerWidth;
+}
+function frame(now){
+  requestAnimationFrame(frame);
+  if (!U) return;
+  const raw = last ? (now - last)/1000 : 0, dt = Math.min(raw, .1);
+  last = now; time += dt;
+  if (raw > 0 && raw < .4 && time > .5) {
+    slow += raw;
+    if (++count === 30) {
+      const avg = slow/30;
+      if (avg > 1/48 && !locked) {
+        if (scale === 1) firstAvg = avg;
+        if (scale > .5) scale = Math.max(.5, scale*.85);
+        // fewer pixels did not help: the browser is capping the frame rate, so stay sharp
+        else { locked = true; if (avg > firstAvg*.9) scale = 1; }
+      }
+      slow = count = 0;
+    }
+  }
+  if (!drag) {
+    const ease = Math.exp(-dt*1.6);
+    vSpin = AUTO + (vSpin - AUTO)*ease; vPitch *= ease;
+    spin += vSpin*dt; pitch = clampPitch(pitch + vPitch*dt);
+  }
+  const px = resize();
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.uniform2f(U.uRes, canvas.width, canvas.height);
+  gl.uniform1f(U.uPx, px);
+  gl.uniform1f(U.uTime, time);
+  gl.uniformMatrix3fv(U.uRot, false, rotation());
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+if (!gl) fail('This page needs WebGL 2. Try a current version of Chrome, Edge, Firefox or Safari.');
+else {
+  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); U = null; });
+  canvas.addEventListener('webglcontextrestored', build);
+  build();
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

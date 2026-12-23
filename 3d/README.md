@@ -1,4 +1,40 @@
-# 3D builds from a prompt, no Blender
+# Build 3D: one file that teaches Claude to build 3D
+
+Add this file to Claude once. After that you only say **"make me a 3D pirate ship"** and Claude follows our whole recipe by itself: it plans the shot, builds in layers, sets light and camera, photographs the result, looks at the pictures and fixes what looks fake.
+
+### 👉 [Download build-3d.zip](https://github.com/rehorm-coder/claude-kits/raw/main/3d/build-3d.zip)
+
+Do not unzip it for the Claude app.
+
+## Add it to Claude
+
+**Claude app or claude.ai**
+
+1. In the sidebar open **Plugins** (or go to claude.ai/plugins).
+2. Click **Add**, then **Upload plugin**, and choose `build-3d.zip`.
+3. If you still see **Customize** instead: Customize > Skills > **+** > Create skill > Upload a skill.
+
+"Code execution and file creation" has to be on in Settings > Capabilities.
+
+**Claude Code** (best results, because here Claude can photograph its own work)
+
+Signed in with the same account, it picks the skill up from the app by itself in recent versions. Or unzip the file and put the `build-3d` folder into `.claude/skills` in your home folder, then start Claude Code again.
+
+## Use it
+
+Open an empty folder in Claude Code and just say what you want:
+
+- "make me a 3D pirate ship"
+- "build a 3D pair of headphones for my product page"
+- "3D treehouse at night, it is raining"
+
+You get one `index.html`. Open it and spin it with your mouse. Then keep talking: "make it sunset", "closer", "add smoke".
+
+We tested it in empty folders with one short sentence each (a pirate ship and a pair of headphones). It uses more of your Claude limit than a quick prompt, because Claude checks its own work several times. Your result will look different every time.
+
+---
+
+# The six builds from the video
 
 Six prompts from the video, the results Claude made from them, and one template for your own object. Every result is a single `index.html` that you open in your browser and spin with your mouse.
 
